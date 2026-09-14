@@ -37,6 +37,7 @@
 #include <Arduino.h>
 #include "../shared/disk_lock.h"
 #include "../shared/image_upload.h"
+#include "../shared/fleet_mdns.h"
 #include "../shared/dirty_snapshot.h"
 #include "USB.h"
 #include "USBMSC.h"
@@ -786,12 +787,18 @@ static void handleScan(){
   wifi_mode_t pm = WiFi.getMode();
   if (!(pm & WIFI_MODE_STA)) WiFi.mode((wifi_mode_t)(pm | WIFI_MODE_STA));
   int n = WiFi.scanNetworks(false, true, false, 200);
+  if (n < 0) {
+    WiFi.scanDelete();
+    server.send(503, "application/json", "{\"error\":\"Wi-Fi scan could not start; please retry\"}");
+    return;
+  }
   String jj = "{\"networks\":[";
   for (int i = 0; i < n && i < 30; i++) {
     if (i) jj += ",";
     jj += "{\"ssid\":\""; jj += jsonEsc(WiFi.SSID(i));
     jj += "\",\"rssi\":"; jj += String(WiFi.RSSI(i));
     jj += ",\"enc\":"; jj += (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "false" : "true");
+    jj += ",\"encrypted\":"; jj += (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "false" : "true");
     jj += "}";
     yield();
   }
@@ -1074,11 +1081,22 @@ static void apiGamesUploadDone(){
   server.send(200,"application/json", j);
 }
 static void apiWifiStatus(){
-  bool sta = (WiFi.status()==WL_CONNECTED);
-  String ip = (g_webmode==1) ? WiFi.localIP().toString() : String(AP_IP);
-  String j = "{\"sta\":"; j += (sta?"true":"false");
-  j += ",\"ip\":\""; j += ip; j += "\",\"sta_ssid\":\""; j += jsonEsc(g_ssid); j += "\"}";
-  server.send(200,"application/json", j);
+  bool sta = (WiFi.status() == WL_CONNECTED);
+  bool ap = (WiFi.getMode() & WIFI_MODE_AP) != 0;
+  String staIp = sta ? WiFi.localIP().toString() : String("");
+  String apIp = ap ? WiFi.softAPIP().toString() : String("");
+  String ssid = sta ? WiFi.SSID() : g_ssid;
+  // Keep the original fields for older clients, and supply the dashboard API.
+  String j = "{\"sta\":"; j += (sta ? "true" : "false");
+  j += ",\"ip\":\""; j += (sta ? staIp : apIp);
+  j += "\",\"sta_connected\":"; j += (sta ? "true" : "false");
+  j += ",\"sta_ip\":\""; j += staIp;
+  j += "\",\"sta_ssid\":\""; j += jsonEsc(ssid);
+  j += "\",\"ap_active\":"; j += (ap ? "true" : "false");
+  j += ",\"ap_ip\":\""; j += apIp;
+  j += "\",\"ap_clients\":"; j += String((unsigned)WiFi.softAPgetStationNum());
+  j += "}";
+  server.send(200, "application/json", j);
 }
 static void apiConfig(){
   String j = "{";
@@ -1156,6 +1174,7 @@ static void sendAliveBeacon(){
 // ── FLEET: peer roster (from beacons) + lowest-MAC master election ──────────
 struct FleetPeer { String id, name, ip, fw; bool hd; bool loaded; bool isPanel; uint32_t seen; };   // #rule: isPanel = a screen; a screen always leads, so dongles defer
 static FleetPeer g_peers[16]; static int g_peer_n = 0;
+static GotekFleetAlias g_fleet_alias;
 static bool      g_is_master = false;
 static uint32_t  g_next_elect_ms = 0;
 #define FLEET_STALE_MS 40000   // drop a peer unheard for >40 s (~3 missed beacons)
@@ -1191,11 +1210,11 @@ static void doElection(){   // a screen always leads; otherwise the lowest MAC w
   String me=discoId(); bool master=true;
   for(int i=0;i<g_peer_n;i++) if(g_peers[i].isPanel){ master=false; break; }   // #rule: a panel (screen) is present -> it is the leader, dongles defer (stay gotekomega-<mac>.local)
   if(master) for(int i=0;i<g_peer_n;i++) if(g_peers[i].id < me){ master=false; break; }
+  // Keep the per-device hostname while adding the fleet leader alias.
+  if (discoName() != MDNS_NAME &&
+      !g_fleet_alias.setLeader(master, MDNS_NAME, (uint32_t)WiFi.localIP())) return;
   if(master!=g_is_master){
     g_is_master=master;
-    MDNS.end();
-    if(master) MDNS.begin(MDNS_NAME); else MDNS.begin(discoName().c_str());
-    MDNS.addService("http","tcp",80);
     Serial.printf("[FLEET] now %s -> %s.local\n", master?"MASTER":"slave", master?MDNS_NAME:discoName().c_str());
   }
 }
@@ -1232,6 +1251,7 @@ static void startWebServer(){
   server.on("/api/games/upload", HTTP_POST, apiGamesUploadDone, handleUpload);
   server.on("/api/games/list",   HTTP_GET,  [](){ server.send(200,"application/json","{\"games\":[]}"); });
   server.on("/api/wifi/status",  HTTP_GET,  apiWifiStatus);
+  server.on("/api/wifi/scan",    HTTP_GET,  handleScan);
   server.on("/api/config",       HTTP_GET,  apiConfig);
   server.on("/api/config",       HTTP_POST, apiConfigSave);
   server.on("/api/system/reboot",HTTP_POST, apiReboot);
@@ -1411,7 +1431,7 @@ void setup() {
     if (WiFi.status() == WL_CONNECTED) {
       g_webmode = 1;
       g_is_master = false;
-      if (MDNS.begin(discoName().c_str())) MDNS.addService("http","tcp",80);   // start as self; election may promote to gotekomega.local
+      if (MDNS.begin(discoName().c_str())) MDNS.addService("http","tcp",80);   // permanent device name; election adds gotekomega.local as an alias
       _tcpServer.begin();        // app can reach us over the LAN too
       _disco.begin(GTI_DISCO_PORT);   // FLEET: open discovery socket
       g_next_alive_ms = 0;            // FLEET: beacon on the next loop tick
