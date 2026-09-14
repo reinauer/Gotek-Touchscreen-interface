@@ -213,11 +213,23 @@ static void hDiskStatus() {
   webPanelHttp.send(200, "application/json", j);
 }
 
+// Sketches with the save guard (svPrepareChange: the last save is on the card before the disk goes, or the
+// disk stays) define GTI_SAVE_GUARD. The others keep detaching without it.
+#if defined(GTI_SAVE_GUARD)
+static bool wpPrepareChange() { return svPrepareChange(); }
+static void wpInvalidate()    { invalidateLocalImage(); }
+static bool wpUnload()        { return doUnload(); }
+#else
+static bool wpPrepareChange() { hardDetach(); return true; }
+static void wpInvalidate()    { g_loaded = false; g_loaded_name = ""; g_loaded_display = ""; g_loaded_path = ""; g_img_bytes = 0; svDirtyReset(); }
+static bool wpUnload()        { doUnload(); return true; }
+#endif
+
 static void hDiskUnload() {
   // lab15p: on the GTi's own Wi-Fi an eject can fetch the dongle's saves, which takes the radio off to
   // join the dongle - in the middle of this reply. So answer first and eject from loop() right after.
   if (g_web_ap) { g_webPendingUnload = true; webPanelHttp.send(200, "application/json", "{\"status\":\"ok\"}"); return; }
-  doUnload();
+  if(!wpUnload()){webPanelHttp.send(409,"application/json","{\"error\":\"Save or eject failed; disk retained\"}");return;}
   g_webDavLoaded = "";
   webPanelHttp.send(200, "application/json", "{\"status\":\"ok\"}");
 }
@@ -471,30 +483,35 @@ static void otaDone() {
 
 // ── Game/image upload (streamed into the RAM disk, then mounted) ────────────
 
-static size_t g_guRecv = 0; static bool g_guOverflow = false, g_guAborted = false; static String g_guName = "";
-// S5: after a failed upload. Nothing written yet -> the previous disk is intact: put it back. Some bytes
-// already written over its data area -> it is no longer that disk: say "empty" and leave the drive off,
-// instead of re-attaching the old FAT over overwritten data.
-static void guFail() {
-  if (g_guRecv == 0) { if (g_loaded) hardAttach(); return; }
-  g_loaded = false; g_loaded_name = ""; g_loaded_display = ""; g_loaded_path = ""; g_img_bytes = 0; svDirtyReset();
-}
+#include "image_upload.h"
+static GotekImageUpload g_guUpload;
+static size_t g_guRecv = 0; static bool g_guWasOnline = false; static String g_guName = "";
+// S5: after a failed upload. Nothing written yet -> the previous disk is intact: put it back. Once bytes
+// went over its data area it is no longer that disk: wpInvalidate() already said "empty", the drive stays off.
+static void guPutBack() { if (g_guWasOnline && g_loaded) hardAttach(); g_guWasOnline = false; }
 static void guUpload() {
   HTTPUpload &up = webPanelHttp.upload();
   if (up.status == UPLOAD_FILE_START) {
-    hardDetach(); g_guRecv = 0; g_guOverflow = false; g_guAborted = false; g_guName = up.filename;
+    if (!g_guUpload.start()) return;
+    g_guRecv = 0; g_guName = up.filename; g_guWasOnline = g_usb_online;
+    if (!wpPrepareChange()) g_guUpload.reject(409);
   } else if (up.status == UPLOAD_FILE_WRITE) {
-    uint8_t *dst = g_disk + DATA_LBA * 512;
-    if (g_guRecv + up.currentSize <= (size_t)MAX_FILE_BYTES) { memcpy(dst + g_guRecv, up.buf, up.currentSize); g_guRecv += up.currentSize; }
-    else g_guOverflow = true;
-  } else if (up.status == UPLOAD_FILE_ABORTED) {   // S5: was unhandled
-    g_guAborted = true; guFail();
-  }
+    if (g_guUpload.write(up.currentSize, MAX_FILE_BYTES)) {
+      if (g_guRecv == 0 && up.currentSize) wpInvalidate();
+      memcpy(g_disk + DATA_LBA * 512 + g_guRecv, up.buf, up.currentSize);
+      g_guRecv += up.currentSize;
+    }
+  } else if (up.status == UPLOAD_FILE_END) { g_guUpload.end(up.totalSize);
+  } else if (up.status == UPLOAD_FILE_ABORTED) { g_guUpload.abort(); guPutBack(); }
 }
 static void guDone() {
-  if (g_guAborted)  { webPanelHttp.send(400, "application/json", "{\"error\":\"Upload was interrupted\"}"); return; }
-  if (g_guOverflow) { guFail(); webPanelHttp.send(413, "application/json", "{\"error\":\"Image is larger than this board's volume\"}"); return; }
-  if (g_guRecv == 0) { guFail(); webPanelHttp.send(400, "application/json", "{\"error\":\"Upload was empty\"}"); return; }
+  const int code = g_guUpload.consume();
+  if (code != 200) {
+    if (code != 409) guPutBack();   // 409: wpPrepareChange() put it back itself
+    webPanelHttp.send(code, "application/json", code == 409 ? "{\"error\":\"The disk in the drive has saves that could not be written\"}" :
+      code == 413 ? "{\"error\":\"Image is larger than this board's volume\"}" : "{\"error\":\"Upload was empty or interrupted\"}");
+    return;
+  }
   memset(g_disk, 0, DATA_LBA * 512);
   build_boot_sector(g_disk);
   build_fat(g_disk + RESERVED_SECTORS * 512, (uint32_t)g_guRecv);
@@ -889,7 +906,7 @@ static void webPanelService() {
   // A queued WebDAV load or a queued eject attaches or detaches a disk on the USB port.
   // That may only happen from loop(), never from inside a modal screen - which is why
   // webPanelPoll() answers the client but leaves both of these alone.
-  if (g_webPendingUnload) { g_webPendingUnload = false; doUnload(); g_webDavLoaded = ""; }   // lab15p
+  if (g_webPendingUnload) { g_webPendingUnload = false; if (wpUnload()) g_webDavLoaded = ""; }   // lab15p
   if (g_webPendingDav.length() > 0) {
     const String remote = g_webPendingDav;
     const String name   = g_webPendingName;

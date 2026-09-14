@@ -34,6 +34,7 @@
 
 #include <Arduino.h>
 #include "../shared/disk_lock.h"
+#include "../shared/image_upload.h"
 #include "../shared/dirty_snapshot.h"
 #include "USB.h"
 #include "USBMSC.h"
@@ -270,7 +271,7 @@ static int32_t onRead(uint32_t lba, uint32_t off, void* buf, uint32_t n) {
 }
 static int32_t onWrite(uint32_t lba, uint32_t off, uint8_t* buf, uint32_t n) {
   GotekDiskGuard guard;
-  if(!n)return 0;
+  if(!n || !g_usb_online)return 0;
 
   uint32_t s = lba*SECTOR_SIZE+off;
   if (s+n > TOTAL_SECTORS*SECTOR_SIZE) return 0;
@@ -289,8 +290,12 @@ static int32_t onWrite(uint32_t lba, uint32_t off, uint8_t* buf, uint32_t n) {
   return (int32_t)n;
 }
 static void usbEventCb(void*,esp_event_base_t,int32_t,void*) {}
-static void hardDetach() { MSC.mediaPresent(false); delay(100); tud_disconnect(); delay(500); g_usb_online=false; }
+static void hardDetach() {
+  { GotekDiskGuard guard; g_usb_online=false; }
+ MSC.mediaPresent(false); delay(100); tud_disconnect(); delay(500); g_usb_online=false; }
 static void hardAttach() {
+  { GotekDiskGuard guard; g_usb_online=true; }
+
   char rev[8]; snprintf(rev,sizeof(rev),"%lu",(unsigned long)g_rev_counter++);
   MSC.productRevision(rev); MSC.mediaPresent(true); delay(50); tud_connect(); delay(200);
   g_usb_online=true;
@@ -344,6 +349,7 @@ static char    g_loader_name[25] = {0};
 static uint8_t g_claim_mac[6]   = {0};
 static char    g_claim_name[25] = {0};
 static bool    g_claim_pending  = false;
+static bool    g_claim_force    = false;   // the claiming screen chose TAKE OVER: unsaved saves may be discarded
 static uint32_t g_claim_ms      = 0;      // a claim only counts for the fling that follows it (20 s)
 static void loaderClear(){ memset(g_loader_mac,0,6); g_loader_name[0]=0; }
 
@@ -728,7 +734,9 @@ static uint32_t   g_next_alive_ms = 0;   // FLEET: next "I'm alive" broadcast
 static inline void wrLE32(uint8_t*p,uint32_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);p[2]=(uint8_t)(v>>16);p[3]=(uint8_t)(v>>24);}
 static inline void wrLE16(uint8_t*p,uint16_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
 static void doEject(WiFiClient& client, bool force){
-  if (!force && g_dirty_count > 0) { client.write((uint8_t)0x02); client.flush(); return; }
+  bool wasLoaded=g_disk_loaded;
+  hardDetach();
+  if (!force && g_dirty_count > 0) { if(wasLoaded)hardAttach(); client.write((uint8_t)0x02); client.flush(); return; }
   if (g_disk_loaded) { hardDetach(); g_disk_loaded = false; }
   dirtyReset(); g_loaded_name=""; ledBlue(false); loaderClear();
   oledStatus("Gotek OMEGA " FW_VERSION, "Ejected (app)", "", "Ready");
@@ -845,7 +853,7 @@ static void handleTCPClient(WiFiClient& client) {
         client.write(verdict); client.write(wl); client.write((const uint8_t*)who, wl);
         return;
       }
-      memcpy(g_claim_mac, in, 6); memcpy(g_claim_name, nb, 25); g_claim_pending = true; g_claim_ms = millis();
+      memcpy(g_claim_mac, in, 6); memcpy(g_claim_name, nb, 25); g_claim_pending = true; g_claim_force = force; g_claim_ms = millis();
       client.write((uint8_t)0x01);
     }
     else if (cmd == CMD_SET_NAME) {   // #24: 1-byte length + name bytes -> g_next_name
@@ -900,10 +908,20 @@ static void handleTCPClient(WiFiClient& client) {
   t0 = millis();
   while (client.available() <= 0 && client.connected() && millis()-t0 < 5000) delay(1);
   if (client.available() <= 0) { free(buf); client.write((uint8_t)0x00); client.stop(); oledStatus("No data", "", "", "disk untouched"); return; }
-  if (g_disk_loaded) { hardDetach(); g_disk_loaded = false; }
+  bool wasLoaded=g_disk_loaded;
+  hardDetach();
+  // 1.6.6: a forced claim is the user answering TAKE OVER to "those saves are lost". On the home LAN the fleet
+  // screens do not fetch a Webby's saves, so there a plain claim must do: refusing would block the dongle for good.
+  bool takeOver=g_claim_pending && (g_claim_force || g_webmode==1) && millis()-g_claim_ms<20000;
+  if(g_dirty_count && !takeOver){
+    if(wasLoaded)hardAttach();
+    free(buf);client.write((uint8_t)0x02);return;
+  }
+  g_disk_loaded=false;g_image_size=0;dirtyReset();
+  g_loaded_name="";
   t0 = millis();
-  while (received < size && millis()-t0 < 30000) {   // 30s = max STALL (no progress), not total  a slow-but-steady fling completes; t0 resets on every read below
-    if (!client.connected()) break;
+  while (received < size && millis()-t0 < 30000) {   // 30s = max STALL (no progress), not total: a slow-but-steady fling completes; t0 resets on every read below
+    if (!client.connected() && !client.available()) break;
     int avail = client.available(); if (avail <= 0) { delay(1); continue; }
     size_t toRead = min((size_t)avail, min(BUF, (size_t)(size-received)));
     int rd = client.read(buf, toRead);
@@ -948,9 +966,7 @@ static bool       g_dns_up = false;
 
 // upload streaming state
 static uint32_t g_up_recv = 0;
-static bool     g_up_overflow = false;
 static String   g_up_name = "";
-static bool     g_up_refused = false;    // 1.6.13: this upload comes from a station that may not load a disk
 static bool     g_ota_refused = false;   // 1.6.13: same for a firmware upload
 // 1.6.13: the mutating web routes of a locked dongle are for owner stations only (read-only routes stay
 // open, so a page that got through before the lock closed shows "locked" instead of going blank).
@@ -1013,38 +1029,55 @@ static void webFinishLoad(){
   oledStatus("LOADED!", "", "USB: attached", "Gotek ready");
   sendSimple(PKT_XIAO_DONE);   // harmless if no ESP-NOW peer
 }
+static GotekImageUpload g_upload;
+static bool prepareWebChange(){
+  bool wasLoaded=g_disk_loaded;
+  hardDetach();
+  // A disk loaded from the browser has no screen that could fetch its saves: do not lock the page out of it.
+  if(g_dirty_count && strcmp(g_loader_name,"web page")){if(wasLoaded)hardAttach();return false;}
+  g_disk_loaded=false;g_loaded_name="";g_image_size=0;dirtyReset();
+  return true;
+}
 static void handleUpload(){
-  HTTPUpload& up = server.upload();
-  if (up.status == UPLOAD_FILE_START) {
-    g_up_recv = 0; g_up_overflow = false;
-    g_up_refused = !webOwnerOk();   // 1.6.13: decided once, before any byte can touch the disk
-    g_up_name = up.filename; if (g_up_name.length()==0) g_up_name = "DISK.ADF";
-  } else if (up.status == UPLOAD_FILE_WRITE) {
-    if (g_up_refused) return;   // 1.6.13: swallow the body, the disk stays as it is
-    // 1.6.12: detach on the FIRST data chunk, not at START - an upload that dies before any
-    // data (or a 0-byte file) leaves the Amiga's disk alone
-    if (g_up_recv == 0 && up.currentSize > 0 && g_disk_loaded) { hardDetach(); g_disk_loaded = false; ledBlue(false); }
-    if (!g_up_overflow && g_up_recv + up.currentSize <= MAX_FILE_BYTES) {
-      memcpy(g_disk + DATA_LBA*SECTOR_SIZE + g_up_recv, up.buf, up.currentSize);
-      g_up_recv += up.currentSize;
-    } else { g_up_overflow = true; }
-  } else if (up.status == UPLOAD_FILE_END) {
-    // finalized by the POST responder below
-  } else if (up.status == UPLOAD_FILE_ABORTED) {
-    if (g_up_recv > 0) markDiskEmpty("browser upload aborted");   // 1.6.12: the data region is half new, half old
-    g_up_recv = 0; g_up_overflow = false;
+  HTTPUpload& up=server.upload();
+  if(up.status==UPLOAD_FILE_START){
+    if(!g_upload.start())return;
+    g_up_recv=0;g_up_name=up.filename; if(g_up_name.length()==0)g_up_name="DISK.ADF";
+    if(!webOwnerOk())g_upload.reject(403);   // 1.6.13: decided once, before any byte can touch the disk
+  }else if(up.status==UPLOAD_FILE_WRITE){
+    if(g_upload.write(up.currentSize,MAX_FILE_BYTES)){
+      // 1.6.12: detach on the FIRST data chunk, not at START - an upload that dies before any
+      // data (or a 0-byte file) leaves the Amiga's disk alone
+      if(g_up_recv==0 && up.currentSize && !prepareWebChange()){g_upload.reject(409);return;}
+      memcpy(g_disk+DATA_LBA*SECTOR_SIZE+g_up_recv,up.buf,up.currentSize);
+      g_up_recv+=up.currentSize;
+    }
+  }else if(up.status==UPLOAD_FILE_END){g_upload.end(up.totalSize);}
+  else if(up.status==UPLOAD_FILE_ABORTED){
+    g_upload.abort();
+    if(g_up_recv>0)markDiskEmpty("browser upload aborted");   // 1.6.12: the data region is half new, half old
+    g_up_recv=0;
   }
 }
+static bool acceptWebUpload(){
+  int code=g_upload.consume();
+  if(code==200)return true;
+  if(g_up_recv>0){g_up_recv=0;markDiskEmpty("browser upload failed");}
+  if(code==403){webRefuse();return false;}
+  const char* error=code==409 ? "Pending saves; save the current disk first" :
+    code==413 ? "image too big - this dongle holds up to 1.75 MB" : "Upload is missing or incomplete";
+  server.send(code,"application/json",String("{\"ok\":false,\"error\":\"")+error+"\",\"err\":\""+error+"\"}");
+  return false;
+}
 static void handleUploadDone(){
-  if (g_up_refused) { g_up_refused = false; g_up_recv = 0; webRefuse(); return; }   // 1.6.13
-  if (g_up_overflow) { markDiskEmpty("browser upload too big"); server.send(413,"application/json","{\"ok\":false,\"err\":\"image too big - this dongle holds up to 1.75 MB\"}"); return; }
-  if (g_up_recv == 0) { server.send(400,"application/json","{\"ok\":false,\"err\":\"empty upload\"}"); return; }
+  if(!acceptWebUpload())return;
   g_loaded_name = g_up_name;
   webFinishLoad();
   server.send(200,"application/json", statusJson());
 }
 static void handleEjectWeb(){
   if (!webOwnerOk()) { webRefuse(); return; }   // 1.6.13
+  if(!prepareWebChange()){server.send(409,"application/json","{\"error\":\"Pending saves\"}");return;}
   if (g_disk_loaded) { hardDetach(); g_disk_loaded = false; }
   dirtyReset(); g_loaded_name=""; ledBlue(false); loaderClear();
   oledStatus("Gotek OMEGA " FW_VERSION, "Ejected (web)", "", "Ready");
@@ -1313,14 +1346,13 @@ static void apiDiskStatus(){
 }
 static void apiDiskUnload(){
   if (!webOwnerOk()) { webRefuse(); return; }   // 1.6.13
+  if(!prepareWebChange()){server.send(409,"application/json","{\"error\":\"Pending saves\"}");return;}
   if (g_disk_loaded) { hardDetach(); g_disk_loaded = false; }
   dirtyReset(); g_loaded_name=""; ledBlue(false); loaderClear();
   server.send(200,"application/json","{\"status\":\"ok\"}");
 }
 static void apiGamesUploadDone(){
-  if (g_up_refused) { g_up_refused = false; g_up_recv = 0; webRefuse(); return; }   // 1.6.13
-  if (g_up_overflow) { markDiskEmpty("browser upload too big"); server.send(413,"application/json","{\"error\":\"image too big for the HD ramdisk\"}"); return; }
-  if (g_up_recv == 0) { server.send(400,"application/json","{\"error\":\"empty upload\"}"); return; }
+  if(!acceptWebUpload())return;
   g_loaded_name = g_up_name;
   webFinishLoad();
   String j = "{\"name\":\""; j += jsonEsc(g_up_name); j += "\",\"bytes\":"; j += String((unsigned)g_up_recv); j += "}";

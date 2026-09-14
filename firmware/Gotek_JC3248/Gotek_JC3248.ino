@@ -1268,7 +1268,7 @@ static int32_t onRead(uint32_t lba,uint32_t off,void*buf,uint32_t n){
 
 static int32_t onWrite(uint32_t lba,uint32_t off,uint8_t*buf,uint32_t n){
   GotekDiskGuard guard;
-  if(!n)return 0;
+  if(!n || !g_usb_online)return 0;
   // 5.9.37: under an alias mount this is the WRITE OVERLAY. The bound below is
   // now the scratch size (the BIGDISK size), not the image size: a write inside it is
   // captured and served back by onRead; one beyond it is refused, so the host
@@ -1290,8 +1290,12 @@ static int32_t onWrite(uint32_t lba,uint32_t off,uint8_t*buf,uint32_t n){
   return n;}
 static void usbEventCB(void*,esp_event_base_t,int32_t,void*){}
 static uint32_t g_rev=1;
-static void hardDetach(){MSC.mediaPresent(false);delay(100);tud_disconnect();delay(500);g_usb_online=false;}
-static void hardAttach(){char r[8];snprintf(r,8,"%lu",(unsigned long)g_rev++);MSC.productRevision(r);MSC.mediaPresent(true);delay(50);tud_connect();delay(200);g_usb_online=true;}
+static void hardDetach(){
+  { GotekDiskGuard guard; g_usb_online=false; }
+MSC.mediaPresent(false);delay(100);tud_disconnect();delay(500);g_usb_online=false;}
+static void hardAttach(){
+  { GotekDiskGuard guard; g_usb_online=true; }
+char r[8];snprintf(r,8,"%lu",(unsigned long)g_rev++);MSC.productRevision(r);MSC.mediaPresent(true);delay(50);tud_connect();delay(200);g_usb_online=true;}
 
 // ── SD ACCESS (v5.1) ─────────────────────────────────────────────────────────
 // Plug the GTi into a PC to add games without cracking the case. The native USB-MSC
@@ -3538,7 +3542,7 @@ static void drawListAndStrip();
 // freshId (fd2, START FRESH): the original goes to that FluxDrive only, with no fetch first; *sent: it was acked.
 // drive (fd4): 1 = DF1 of the single FluxDrive (the split INSERT's right half); 0 = DF0 / everything else, as before.
 static bool doLoadSelected(const String&p,const String&freshId=String(),bool*sent=nullptr,int drive=0);
-static void doUnload();
+static bool doUnload();
 static void doEject(int drive=0);  // EJECT on the touchscreen: doUnload(), and in fleet mode the FluxDrive target first; drive 1 (fd4): DF1 of the FluxDrive only
 static void doDriveInfo();         // fd4 round 2: the full-screen DRIVE INFO of the FluxDrive target (a tap on NOW PLAYING)
 static bool fleetEjectTarget(int drive=0);    // defined with the fleet manager
@@ -4791,7 +4795,7 @@ static bool calmDiskSwap(bool gameLoaded,bool hotswap){
 static void calmSwapTo(const String&file,int drive){
   const int n=calmBuildTargets(g_gtBuf,GT_MAX_TARGETS);
   if(n==1&&g_gtBuf[0].peer>=0&&g_gtBuf[0].kind==GT_DONGLE){ String err; pfSendCommand(g_pfPeers[g_gtBuf[0].peer].ip,g_pfPeers[g_gtBuf[0].peer].tcp,PF_CMD_EJECT,err); }
-  if(g_loaded) doUnload();
+  if(g_loaded&&!doUnload()) return;
   doLoadSelected(file,String(),nullptr,drive);
 }
 static inline uint16_t calmCardBg(){ return (g_neo||skinSlotOk(skin::S_PANEL))?COL_BG:COL_PANEL; }   // the colour behind text on a card
@@ -6045,9 +6049,9 @@ static bool svPatchInPlace(const String&path,const uint8_t*map,uint32_t mapBits,
 }
 // Standalone flush: persist our own RAM disk's written sectors to SD.
 static uint8_t g_sv_fail=0;
-static void svFlushStandalone(){
-  if(!svPending())return;
-  if(g_saves_mode==0||!g_loaded||!g_loaded_path.length()){g_sv_fseq=g_sv_wseq;return;}   // OFF / diag disk: nothing written to the card (lab15c: the Gotek still sees its own writes until eject)
+static bool svFlushStandalone(){
+  if(!svPending())return true;
+  if(g_saves_mode==0||!g_loaded||!g_loaded_path.length()){g_sv_fseq=g_sv_wseq;return true;}   // OFF / diag disk: nothing written to the card (lab15c: the Gotek still sees its own writes until eject)
   uint32_t seq0; { GotekDiskGuard guard; seq0=g_sv_wseq; }                          // writes that land during the flush make it pending again
   String master=g_loaded_path;                      // what the Amiga on the cable was given
   String orig=g_loaded_orig.length()?g_loaded_orig:master;
@@ -6068,8 +6072,12 @@ static void svFlushStandalone(){
     g_sv_fseq=seq0;g_sv_fail=0;svToast("SAVED: "+g_loaded_name);
   }else{
     g_sv_last_write=millis();                       // back off one settle window, then retry
-    if(++g_sv_fail>=2){g_sv_fseq=g_sv_wseq;g_sv_fail=0;svToast("SAVE FAILED - GAVE UP");}   // lab15e: retry ONCE - a card that fails twice is not helped by more writes (the game still sees its data until eject)
+    if(++g_sv_fail>=2){                             // lab15e: retry ONCE on our own - a card that fails twice is not helped by more writes
+      g_sv_fail=0;g_sv_last_write=0;                // still pending: the next write, eject or load tries again
+      svToast("SAVE FAILED - RETRY REQUIRED");
+    }
   }
+  return ok;
 }
 // Wireless persist callback — runs inside espnowFetchSave, between CRC-verify and ack.
 static bool svPersistWireless(uint32_t load_id,uint32_t img_size,const uint8_t*map,uint16_t mapLen,const uint8_t*packed,uint32_t nSec){
@@ -6094,9 +6102,9 @@ static bool svPersistWireless(uint32_t load_id,uint32_t img_size,const uint8_t*m
   return svPatchCore(master,sav,map,(uint32_t)mapLen*8,packed,nullptr);
 }
 // Wireless fetch driver: overlay + dance + repaint. Called from loop/interlocks.
-static void svFetchWireless(){
-  if(g_saves_mode==0){g_espnow_dirty=false;return;}                   // SAVES=OFF: ignore beacons
-  if(!g_wireless_mode||!g_espnow_started||!espnowIsPaired())return;
+static bool svFetchWireless(){
+  if(g_saves_mode==0){g_espnow_dirty=false;return true;}                   // SAVES=OFF: ignore beacons
+  if(!g_wireless_mode||!g_espnow_started||!espnowIsPaired())return false;
   gfx_fillRect(0,VH/2-24,VW,48,COL_ACCENT);gfx_setTextSize(2);gfx_setTextColor(TFT_WHITE,COL_ACCENT);
   {const char*m="SAVING GAME...";int tw=gfx_textWidth(m);gfx_setCursor((VW-tw)/2,VH/2-8);gfx_print(m);}gfx_flush();
   bool ok=espnowFetchSave(svPersistWireless);
@@ -6104,8 +6112,28 @@ static void svFetchWireless(){
   gfx_flush();
   if(ok){String nm=g_sv_wl_path.length()?basenameNoExt(filenameOnly(g_sv_wl_path)):String("disk");svToast("SAVED: "+nm);}
   else svToast("SAVE FETCH FAILED");
+  return ok;
 }
 
+// Freeze USB before the final save so no write can race the change.
+static bool svPrepareChange(){
+  bool wasOnline=g_usb_online;
+  if(wasOnline)hardDetach();
+  if(!svFlushStandalone()){
+    if(wasOnline)hardAttach();
+    return false;
+  }
+  if(g_wireless_mode && g_espnow_started && espnowIsPaired() && (g_espnow_dirty || g_sv_wl_path.length()) && !svFetchWireless()){   // fleet mode: fdFetchFirst asks the FluxDrive
+    if(wasOnline)hardAttach();
+    return false;
+  }
+  return true;
+}
+static void invalidateLocalImage(){
+  g_loaded=false;g_loaded_name="";g_loaded_display="";g_loaded_path="";g_loaded_orig="";g_img_bytes=0;
+  g_loaded_game_idx=-1;g_loaded_disk_idx=-1;g_sv_img_size=0;
+  svDirtyReset();g_alias=false;
+}
 // ── LAN saves (v2 writing): a FluxDrive's save fetched over home Wi-Fi ──────────────────────────────────────────────
 // In fleet mode (WIRELESS + WiFi) a FluxDrive is a LAN peer, not an ESP-NOW pairing. Its beacon says how many sectors
 // of the disk it holds are unsaved ("dirty") and which disk that is ("load_id": the uid its push ack gave). For the disk
@@ -6607,10 +6635,6 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
     gfx_setCursor(6,MSG_Y+56);gfx_print(T(L_USE_CABLE));
     gfx_flush();msgHold();drawFullUI();gfx_flush();return false;
   }
-  // v4.8.0 interlocks: pending saves die when the RAM disk is rebuilt — drain first
-  // (v4.8.1: own-disk flush runs in ANY mode — a wireless GTi can still be USB-attached)
-  if(g_wireless_mode&&g_espnow_started&&g_espnow_dirty)svFetchWireless();
-  if(svPending()&&g_loaded)svFlushStandalone();
   // LAN saves: going to one FluxDrive (the only peer in reach)? Its unsaved writes go to the card first - this disk
   // replaces them on it - and the own save staged below is then up to date.
   // fd2, START FRESH (freshId): the original goes to that FluxDrive, whoever else is in reach - the image itself, not its
@@ -6621,8 +6645,13 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
   const int fdOne=fresh?pfPeerIdx(freshId):(g_loadForce.length()?((forcedIdx>=0&&fdIsFluxDrive(g_pfPeers[forcedIdx].board.c_str()))?forcedIdx:-1):fdSingleFluxPeer());
   if(fresh&&fdOne<0)return false;
   if(fdOne>=0&&!fdFetchFirstOrAsk(g_pfPeers[fdOne].ip,"SEND",fresh,drive))return false;   // its saves not fetched (the drive's own: fd4), and the answer was CANCEL
+  // v4.8.0 interlocks: pending saves die when the RAM disk is rebuilt — drain first
+  // (v4.8.1: own-disk flush runs in ANY mode — a wireless GTi can still be USB-attached)
+  const bool s2Detached=g_usb_online;             // svPrepareChange takes the disk off USB; every early return below puts it back
+  if(!svPrepareChange())return false;
+  auto s2PutBack=[&](){ if(s2Detached&&g_loaded) hardAttach(); };   // S2: nothing was changed yet -> the old disk is still valid
+  if(!GotekSave::recover(SD_MMC)){s2PutBack();return false;}
   // Prefer the save-copy when one exists (COPY mode): saves accumulate in the .sav
-  if(!GotekSave::recover(SD_MMC))return false;
   String loadPath=adfPath;
   if(!fresh&&g_saves_mode==1&&savExistsFor(adfPath))loadPath=savPathFor(adfPath);
   // lab15i: going to ONE dongle (not a Hivemind fan-out)? Then that dongle gets its OWN save if it has one
@@ -6653,7 +6682,7 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
   }
   loadScreenOpen((g_sel>=0&&g_sel<(int)g_games.size()&&g_games[g_sel].name.length())?String(g_games[g_sel].name.c_str()):basenameNoExt(filenameOnly(adfPath)));   // one box, one bar, for the whole load
   // Clean swap: if a disk is already mounted, cleanly eject first so the host re-reads the new media.
-  // FORCESWAP=ON skips this and swaps the bytes in place (faster, but the host may not notice).
+  // svPrepareChange detached it above, FORCESWAP=ON too: no write may race the final save or the read below.
   // #console: this disk goes to a dongle ONLY if one is actually reachable; with none in earshot
   // the panel stays the local drive, exactly as it does in every other mode.
   const bool toFleet = (g_wireless_mode && g_link_home && WiFi.status()==WL_CONNECTED && pfVisibleCount()>0);
@@ -6664,9 +6693,6 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
     if(!fresh&&g_loadForce.length()){ fleetOnly=pfPeerIdx(g_loadForce); fleetVn=fleetOnly>=0?1:0; }
     if(fresh){ fleetOnly=pfPeerIdx(freshId); fleetVn=fleetOnly>=0?1:0; } }
   const bool direct=toFleet&&fleetVn==1&&fleetOnly>=0;
-  const bool s2Detached=(!toFleet && g_loaded && !g_forceswap);   // S2: remember, so every early return can put the previous disk back
-  if(s2Detached) hardDetach();
-  auto s2PutBack=[&](){ if(s2Detached){ mscAnnounce(g_alias?g_alias_sectors:TOTAL_SECTORS); hardAttach(); } };   // S2: nothing was changed yet -> the old disk is still valid
   File f=SD_MMC.open(loadPath.c_str(),FILE_READ);if(!f){s2PutBack();gfx_setTextColor(TFT_RED,COL_PANEL);gfx_setCursor(6,MSG_Y+40);gfx_print(T(L_FAILED));gfx_flush();msgHold();drawFullUI();gfx_flush();return false;}
   // Use VFS to get real file size (SD_MMC f.size() returns 0 for subdirectory files)
   String vfsLoad="/sdcard"+loadPath;
@@ -6690,7 +6716,7 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
       gfx_setCursor(6,MSG_Y+58);gfx_print(T(L_USE_CABLE));
       gfx_flush();msgHold();drawFullUI();gfx_flush();return false;
     }
-    g_alias=false;
+    invalidateLocalImage();
     if(direct){ f.close(); copied=fsz; }   // nothing is copied: the push reads the card itself
     else {
       f.close();
@@ -6723,9 +6749,9 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
     // the full expression ended. GEN keeps the real name+ext so FlashFloppy can
     // detect the format, exactly as the RAM-disk path does.
     String vn = presentName(adfPath);   // lab14q: GEN real name, ADF/DSK DISK.xxx unless LONGNAME=ON
+    if(geomOk)invalidateLocalImage();   // aliasMount rewrites the metadata: a failure must not leave the old disk's name behind
     if(!geomOk || !aliasMount(loadPath,fsz,vn.c_str(),pS,pC,&aerr)){
-      g_alias=false;
-      if(s2Detached){ g_loaded=false; g_loaded_name=""; g_loaded_display=""; }   // S2: aliasMount already dropped the old alias -> say "empty", not "loaded"
+      s2PutBack();   // only when the geometry was refused: past that point invalidateLocalImage() already said "empty"
       gfx_fillRect(0,MSG_Y,MSG_W,MSG_H,COL_PANEL);
       gfx_setTextSize(1);gfx_setTextColor(0xE8C4,COL_PANEL);
       gfx_setCursor(6,MSG_Y+16);gfx_print(T(L_FAILED));
@@ -6808,7 +6834,7 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
       if(ok)fdRecordFling(p.ip,uid,g_loaded_path,fresh,drive);   // one target: a FluxDrive's record of the disk it holds now (its own save when it has one; any other board: nothing); fresh: START FRESH keeps the replaced record of the same game
       if(sent)*sent=ok;
       if(!ok){ if(g_loadQuiet) g_loadErr=err; else hwMsg("Not sent",err.c_str(),COL_AMBER,2200); }   // done: the bar is at 100 %, nothing more to say (A600-aa3: several drives say it once, at the end)
-      if(!ok&&!fresh){ if(direct) stageImage(loadPath,adfPath,fsz); hardAttach(); }   // A direct send left nothing in RAM: stage it now so the disk can still mount on our own port   // the dongle refused or vanished - keep the disk usable on our own port (START FRESH: nobody asked for it here)
+      if(!ok&&!fresh){ if(!direct||stageImage(loadPath,adfPath,fsz)==fsz) hardAttach(); else { invalidateLocalImage(); svToast("IMAGE READ FAILED"); } }   // A direct send left nothing in RAM: stage it now so the disk can still mount on our own port   // the dongle refused or vanished - keep the disk usable on our own port (START FRESH: nobody asked for it here)
     }
     drawFullUI();gfx_flush();return true;   // a modal owned the screen; repaint all of it
   }
@@ -6984,14 +7010,14 @@ static bool doLoadWebdav(const String&remotePath,const String&showName){
     if(WiFi.status()!=WL_CONNECTED){g_dav_fail="WiFi join failed";Serial.println("[DAV] "+g_dav_fail);WiFi.disconnect();WiFi.mode(WIFI_OFF);return false;}
   }
   davApplyConfig();
-  if(g_loaded&&!g_forceswap)hardDetach();
+  if(!svPrepareChange()){g_dav_fail="Save failed; previous disk retained";return false;}
+  invalidateLocalImage();
   long got=davClient.streamToBuffer(remotePath,g_disk+DATA_LBA*512,MAX_FILE_BYTES,false);
   davClient.closeIdle();                          // the pooled TLS context is ~50KB of internal heap
   if(!keepUp){WiFi.disconnect();delay(100);WiFi.mode(WIFI_OFF);}   // standalone: same leave discipline as espnowSendDiskHome
   if(got<=0||davClient.lastTruncated()){
     g_dav_fail=davClient.lastError();
     Serial.printf("[DAV] fetch failed: %s\n",davClient.lastError().c_str());
-    if(g_loaded)hardAttach();                     // put the previous disk back
     return false;
   }
   // build_volume() would memset the data region we just filled — build the
@@ -7046,6 +7072,7 @@ static String neoBenchJson(){
 #define GTI_WEB_FLEET 1      // OMEGAWARE: LAN dongle roster + fling endpoints (needs panel_fleet.h)
 #define GTI_WEB_OTA_VIA_SD 1   // S9: a web firmware upload is saved to the SD card, then installed locally (no Wi-Fi during the flash write)
 static void doFirmwareUpdateFrom(const String& forcePath, bool ask);
+#define GTI_SAVE_GUARD 1     // svPrepareChange / invalidateLocalImage above
 #include "../shared/web_panel.h"
 // webPanelBegin (shared, byte-identical to its twin in the OMEGAWARE tree) joins with Arduino's default fast scan. The
 // sketch sets the strongest-AP scan right before it and puts the default back right after, as wifiBeginStrongest does:
@@ -7075,13 +7102,12 @@ static void hFdSndBuf(){
   webPanelHttp.send(200,"application/json",String("{\"fd_sndbuf\":\"")+(pfCfgSwitchOn("FD_SNDBUF",true)?"ON":"OFF")+"\"}");
 }
 
-static void doUnload(){
+static bool doUnload(){
+  if(!svPrepareChange())return false;
   // v4.8.0: EJECT is a save point — drain before the disk goes away
   // (v4.8.1: own-disk flush in any mode)
-  if(svPending())svFlushStandalone();
-  if(g_wireless_mode&&g_espnow_started&&g_espnow_dirty)svFetchWireless();
-  hardDetach();g_loaded=false;g_loaded_name="";g_loaded_display="";g_img_bytes=0;g_pfTargetName="";g_loaded_path="";g_loaded_orig="";g_loaded_game_idx=-1;g_loaded_disk_idx=-1;svDirtyReset();g_alias=false;   // 5.9.37: drop any alias mapping
-  if(g_wireless_mode&&g_espnow_started&&espnowIsPaired())espnowSendEject();drawStatusBar();drawListAndStrip();gfx_flush();}
+  g_loaded=false;g_loaded_name="";g_loaded_display="";g_img_bytes=0;g_pfTargetName="";g_loaded_path="";g_loaded_orig="";g_loaded_game_idx=-1;g_loaded_disk_idx=-1;svDirtyReset();g_alias=false;   // 5.9.37: drop any alias mapping
+  if(g_wireless_mode&&g_espnow_started&&espnowIsPaired())espnowSendEject();drawStatusBar();drawListAndStrip();gfx_flush();return true;}
 // EJECT on the touchscreen (cover, action strip, reel, tap-to-load). Fleet mode with a FluxDrive target: that FluxDrive
 // is told first (fleetEjectTarget), whether or not this panel staged its disk; then this panel's staging goes, as before.
 // doUnload() itself stays this panel only: the web page calls it inside a request handler (which must not block), a
@@ -7104,11 +7130,11 @@ static void diagInflate(const uint8_t*src,uint32_t slen,uint8_t*dst){
 }
 // Mount the built-in Amiga Test Kit as the emulated disk — works with no SD card inserted.
 static void doLoadDiag(){
-  
+  if(!svPrepareChange())return;
+  invalidateLocalImage();
   gfx_fillRect(0,MSG_Y,MSG_W,MSG_H,COL_PANEL);
   gfx_setTextSize(1);gfx_setTextColor(TFT_CYAN,COL_PANEL);gfx_setCursor(6,MSG_Y+16);gfx_print("AMIGA TEST KIT");
   gfx_setTextColor(COL_LIT,COL_PANEL);gfx_setCursor(6,MSG_Y+28);gfx_print(T(L_LOADING_DIAG));gfx_flush();
-  if(g_loaded && !g_forceswap) hardDetach();
   g_alias=false;mscAnnounce(TOTAL_SECTORS);               // 5.9.37: diag disk is a RAM-disk mount
   build_volume("DISK.ADF",DIAG_ADF_SIZE);                 // force an .ADF image regardless of MODE
   diagInflate(DIAG_RLE,DIAG_RLE_LEN,g_disk+DATA_LBA*512);
