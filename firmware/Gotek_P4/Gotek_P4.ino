@@ -21,6 +21,7 @@
 #include "driver/sdmmc_host.h"     // 5.9.38: raw sector-0 peek when the card will not mount
 #include "driver/sdmmc_defs.h"
 #include "sdmmc_cmd.h"
+#include "../shared/save_image.h"
 #include "driver/spi_master.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_vendor.h"
@@ -5493,7 +5494,7 @@ static bool savBadgeForOne(const String&adfPath,const String&sv){
     return SD_MMC.exists(sv);                   // no list yet, or the folder a too-big walk stopped in: live check
   String l=sv; l.toLowerCase(); return std::binary_search(g_savset.begin(),g_savset.end(),coverHash(l));
 }
-// Copy base→sav.tmp, patch dirty sectors, atomic rename. Sector source is either
+// Copy base→sav.tmp, patch dirty sectors, recoverable replacement. Sector source is either
 // `packed` (k-th set bit = k-th 512B block; wireless) or `ram` (g_disk; standalone).
 // lab15d: when a save fails, svErr() says which step and why (errno) - it goes into gti.log.
 static char g_sv_err[96]="";
@@ -5503,32 +5504,15 @@ static void svErr(const char*step,uint32_t n=0xFFFFFFFFu){ int e=errno;
 static bool svPatchCore(const String&master,const String&sav,const uint8_t*map,uint32_t mapBits,
                         const uint8_t*packed,const uint8_t*ram,bool fromMaster=false){
   g_sv_err[0]=0; errno=0;
-  String base=(!fromMaster&&SD_MMC.exists(sav))?sav:master;   // lab15i: fromMaster = rebuild the save from what the Amiga was given
-  String tmp=sav+".tmp";
-  SD_MMC.remove(tmp);
-  {File in=SD_MMC.open(base,FILE_READ);if(!in){svErr("open image to copy");return false;}
-   File out=SD_MMC.open(tmp,FILE_WRITE);if(!out){in.close();svErr("create .tmp");return false;}
-   uint8_t*buf=(uint8_t*)malloc(16384);if(!buf){in.close();out.close();SD_MMC.remove(tmp);svErr("no 16 KB copy buffer");return false;}
-   int rd; uint32_t tot=0; bool cok=true;
-   while((rd=in.read(buf,16384))>0){ if((int)out.write(buf,rd)!=rd){cok=false;break;} tot+=rd; }   // lab15d: a short write (card full) fails the save instead of patching a cut-off copy
-   free(buf);in.close();out.close();
-   if(!cok){SD_MMC.remove(tmp);svErr("copy short at byte",tot);return false;}}
-  File f=SD_MMC.open(tmp,"r+");if(!f){SD_MMC.remove(tmp);svErr("reopen .tmp");return false;}
-  uint32_t k=0;bool ok=true;
-  for(uint32_t i=0;i<mapBits;i++){
-    if(!((map[i>>3]>>(i&7))&1))continue;
-    const uint8_t*src=packed?(packed+(size_t)k*512):(ram+(size_t)(DATA_LBA+i)*512);
-    if(!f.seek(i*512UL)){svErr("seek to sector",i);ok=false;break;}
-    if(f.write(src,512)!=512){svErr("write sector",i);ok=false;break;}
-    k++;
-  }
-  f.flush();f.close();
-  if(!ok){SD_MMC.remove(tmp);return false;}
-  SD_MMC.remove(sav);
-  bool _ok=SD_MMC.rename(tmp,sav);
-  if(_ok) savSetAdd(sav);   // lab14i: the badge (and next boot's list) know about it straight away
-  else svErr("rename .tmp to the save file");
-  return _ok;
+  // lab15i: fromMaster = rebuild the save from what the Amiga was given
+  bool ok=GotekSave::patch(SD_MMC, master, sav, map, mapBits,
+    [&](uint32_t sector, uint32_t k, uint8_t* dst) {
+      const uint8_t* src = packed ? packed + (size_t)k * 512 : ram + (size_t)(DATA_LBA + sector) * 512;
+      memcpy(dst, src, 512);
+      return true;
+    }, fromMaster, svErr);
+  if(ok) savSetAdd(sav);   // lab14i: the badge (and next boot's list) know about it straight away
+  return ok;
 }
 static void svToast(const String&msg){
   gfx_fillRect(0,0,VW,STATUS_H,COL_GREEN);gfx_setTextSize(1);gfx_setTextColor(TFT_BLACK,COL_GREEN);
@@ -5670,6 +5654,7 @@ static bool doLoadSelected(const String&adfPath){
   if(g_wireless_mode&&g_espnow_started&&g_espnow_dirty)svFetchWireless();
   if(svPending()&&g_loaded)svFlushStandalone();
   // Prefer the save-copy when one exists (COPY mode): saves accumulate in the .sav
+  if(!GotekSave::recover(SD_MMC))return false;
   String loadPath=adfPath;
   if(g_saves_mode==1&&savExistsFor(adfPath))loadPath=savPathFor(adfPath);
   // lab15i: going to ONE dongle (not a Hivemind fan-out)? Then that dongle gets its OWN save if it has one
@@ -7589,6 +7574,10 @@ void setup(){
       sdForeignFsNotice(fk);                           // lab14h: explain, change nothing
       gfx_fillScreen(TFT_BLACK);                       // carry on to the normal no-card path
     }
+  }
+  if(sdok && !GotekSave::recover(SD_MMC)){
+    Serial.println("Save recovery failed; SD disabled to preserve files");
+    SD_MMC.end(); sdok=false;
   }
   if(sdok){
     sdPullups();                                   // lab14g: CMD/D0 pull-ups, then the metadata guard before ANY card write
