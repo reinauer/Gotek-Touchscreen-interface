@@ -97,9 +97,14 @@ bool   espnowSendDiskTo(const uint8_t* mac, uint32_t size);   // multicast: send
 // (ioIp seeds a cached IP and receives the resolved one to persist), push over TCP-3333.
 bool   espnowSendDiskHome(const String& ssid, const String& pass, String& ioIp, uint32_t size);
 void   espnowSetFlingName(const String& nameWithExt);   // 1.6.3 wireless DSK fix: real filename+ext for the next fling (sent as CMD_SET_NAME)
-void   espnowSendEject();
 // lab3-P4G7 (P4 Wi-Fi-direct only): the sketch registers its save writer once; the radio layer then pulls the dongle's game
-// saves back before every new send to that dongle and on EJECT. Results for the UI after espnowSendEject():
+// saves back before every new send to that dongle.
 void   espnowSetSavePersist(SavePersistCb cb);
 extern volatile int  g_p4_eject_result;   // 1 = dongle ejected, 2 = dongle kept the disk (unsaved writes), 0 = no link / no answer, -1 = nothing to eject
 extern volatile int  g_p4_saved_secs;     // sectors written back by the last save pull (0 = none), -1 = the pull failed
+// Ejects and waits for the dongle's answer: true = the disk is out (or, with loadId set, that load was already gone).
+// force also drops unsaved writes, so it asks first when the disk belongs to another screen.
+bool   espnowSendEject(bool force=false,uint32_t loadId=0);
+
+void espnowSetHome(bool enabled,const String& ssid,const String& pass,const String& ip);
+bool espnowPollStatus();

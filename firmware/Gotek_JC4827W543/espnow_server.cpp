@@ -3,6 +3,7 @@
 // WiFi TCP: disk data transfer (reliable, fast)
 
 #include "espnow_server.h"
+#include "../shared/home_wifi.h"
 #include "../shared/save_geometry.h"
 #include <Arduino.h>
 #include "ESP32_NOW.h"
@@ -15,6 +16,9 @@
 #define ESPNOW_CHANNEL 6
 
 // ---------- State ----------
+void espnowSetHome(bool enabled,const String& ssid,const String& pass,const String& ip){
+  GotekHome::configure(enabled,ssid,pass,ip);
+}
 volatile bool g_espnow_paired                = false;
 volatile bool g_espnow_xiao_ready            = false;
 volatile bool g_espnow_xiao_done             = false;
@@ -469,6 +473,7 @@ static void dongleSsidForget(){ _ssidName = ""; memset(_ssidMac, 0, 6); }   // a
 // back yet (both followed by length + that screen's name). Older dongles answer 0x00 (unknown command),
 // which means "go ahead" - exactly the old behaviour.
 #define CMD_CLAIM 0x0A   // lab14u: was 0x07, which is ENROLL in the signed fleet wire contract (#24: 0x07 ENROLL / 0x08 AUTH / 0x09 UNENROLL, 0x05 reject)
+#define CMD_GET_CAPS 0x0F   // "GC", version, loaded, largest image (LE32). 0x07-0x0E belong to the fleet commands and CLAIM
 static ClaimAskCb _claimAsk = nullptr;
 static String     _myName   = "";
 static bool       _claimCancelled = false;
@@ -506,6 +511,7 @@ static void restoreEspNow();   // defined below (save fetch section)
 
 static bool sendDiskCore(const uint8_t* mac, const char* ipc, uint32_t size, uint32_t connectTimeoutMs, bool claim) {
   String ip = String(ipc);
+  _claimCancelled = false;
   Serial.printf("[TCP] Connecting to XIAO at %s:%d\n", ip.c_str(), DONGLE_TCP_PORT);
 
   // Stop ESP-NOW before switching WiFi mode
@@ -595,7 +601,7 @@ static bool sendDiskCore(const uint8_t* mac, const char* ipc, uint32_t size, uin
     if (written == 0) { Serial.println("[TCP] Write error"); break; }
     sent += written;
   }
-  client.clear();
+  client.flush();
   Serial.printf("[TCP] Sent %lu bytes\n", (unsigned long)sent);
 
   // Wait for XIAO to confirm (single byte: 0x01=OK, 0x00=ERROR)
@@ -648,68 +654,38 @@ static bool sendDiskCore(const uint8_t* mac, const char* ipc, uint32_t size, uin
 
 // Home-WiFi transport: join the home router (STA/DHCP), resolve the dongle via mDNS
 // "gotek.local" (or use the cached ioIp), push the disk over TCP-3333, then restore
-// ESP-NOW/AP_STA exactly like sendDiskCore. ioIp receives the resolved IP to persist.
+// the radio state it found. ioIp receives the resolved IP to persist.
 bool espnowSendDiskHome(const String& ssid, const String& pass, String& ioIp, uint32_t size) {
-  if (ssid.length() == 0) { g_espnow_xiao_error = true; return false; }
-  Serial.printf("[HOME] Joining '%s' to reach the dongle\n", ssid.c_str());
-  ESP_NOW.end(); delay(100);
-  WiFi.mode(WIFI_STA); delay(100);
-  WiFi.persistent(false); WiFi.setAutoReconnect(false);
-  WiFi.disconnect(false, true); delay(200);
-  WiFi.begin(ssid.c_str(), pass.c_str());
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis()-t0 < 15000) { delay(200); Serial.print("."); }
-  Serial.println();
-
-  bool ok = false;
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("[HOME] Joined. IP %s\n", WiFi.localIP().toString().c_str());
-    String ip = ioIp;                                  // cached IP is the fallback
-    if (MDNS.begin("gti-remote")) {
-      IPAddress r = MDNS.queryHost("gotekomega", 2500);     // Webby advertises gotekomega.local in WiFi mode
-      if ((uint32_t)r != 0) { ip = r.toString(); ioIp = ip; Serial.printf("[HOME] gotek.local -> %s\n", ip.c_str()); }
-      MDNS.end();
-    }
-    if (ip.length() > 0 && !tcpClaim(ip.c_str())) {   // lab14s: take-over question, same as the ESP-NOW path
-      Serial.println("[HOME] not sent - the user kept the other screen's disk");
-    } else if (ip.length() > 0) {
-      tcpSendSetName(ip.c_str());   // 1.6.3: real filename+ext for the fling
+  GotekHome::configure(true,ssid,pass,ioIp);
+  _claimCancelled=false;
+  ESP_NOW.end();
+  String ip; bool ok=false;
+  if(GotekHome::begin(ip)){
+    ioIp=ip;
+    if(tcpClaim(ip.c_str())){       // lab14s: take-over question, same as the direct link
+      tcpSendSetName(ip.c_str());   // Preserve the image extension on home Wi-Fi too.
       WiFiClient client;
-      if (client.connect(ip.c_str(), DONGLE_TCP_PORT)) {
-        uint8_t* src = g_disk + ESPNOW_DATA_LBA * ESPNOW_SECTOR_SIZE;
-        uint8_t hdr[4] = { (uint8_t)(size>>24),(uint8_t)(size>>16),(uint8_t)(size>>8),(uint8_t)size };
-        client.write(hdr, 4);
-        uint32_t sent = 0; const size_t BUF = 4096;
-        while (sent < size) { size_t n = min((uint32_t)BUF, size-sent); size_t w = client.write(src+sent, n); if (!w) break; sent += w; }
-        client.clear();
-        t0 = millis(); while (!client.available() && millis()-t0 < 10000) delay(10);
-        if (client.available()) {
-          ok = (client.read() == 0x01);
-          if (ok) { uint32_t tid = millis(); uint8_t lid[4]; int got = 0;
-            while (got < 4 && millis()-tid < 300) { if (client.available()) lid[got++] = client.read(); else delay(5); }
-            g_espnow_load_id = (got == 4) ? ((uint32_t)lid[0]|((uint32_t)lid[1]<<8)|((uint32_t)lid[2]<<16)|((uint32_t)lid[3]<<24)) : 0;
-          }
+      if(client.connect(ip.c_str(),DONGLE_TCP_PORT)){
+        uint8_t header[4]={(uint8_t)(size>>24),(uint8_t)(size>>16),(uint8_t)(size>>8),(uint8_t)size};
+        uint32_t sent=0;
+        if(client.write(header,4)==4){
+          const uint8_t* data=g_disk+ESPNOW_DATA_LBA*ESPNOW_SECTOR_SIZE;
+          while(sent<size){size_t n=min((uint32_t)4096,size-sent);size_t w=client.write(data+sent,n);if(!w)break;sent+=w;}
         }
+        uint8_t ack[5];uint32_t got=0,start=millis();
+        while(sent==size && got<5 && millis()-start<10000){
+          if(client.available())ack[got++]=client.read();
+          else if(!client.connected())break;else delay(5);
+        }
+        ok=sent==size && got==5 && ack[0]==1;
+        if(ok)g_espnow_load_id=(uint32_t)ack[1]|((uint32_t)ack[2]<<8)|((uint32_t)ack[3]<<16)|((uint32_t)ack[4]<<24);
         client.stop();
-        Serial.printf("[HOME] sent %lu bytes, ack=%s\n", (unsigned long)sent, ok?"OK":"ERR");
-      } else Serial.println("[HOME] TCP connect failed");
-    } else Serial.println("[HOME] dongle not found (mDNS gotek.local + no cached IP)");
-  } else Serial.println("[HOME] home WiFi join failed");
-
-  // Restore ESP-NOW / AP_STA (same teardown as sendDiskCore)
-  WiFi.disconnect(); delay(200);
-  WiFi.mode(WIFI_AP_STA); gtiApUp(); WiFi.setChannel(ESPNOW_CHANNEL);
-  while (!WiFi.STA.started()) delay(100);
-  ESP_NOW.begin(); ESP_NOW.onNewPeer(onNewPeer, nullptr);
-  if (_bcastPeer) { delete _bcastPeer; _bcastPeer = nullptr; }
-  _bcastPeer = new GotekPeer(ESP_NOW.BROADCAST_ADDR, ESPNOW_CHANNEL, WIFI_IF_STA, nullptr);
-  if (!_bcastPeer->add_peer()) { delete _bcastPeer; _bcastPeer = nullptr; }
-  if (g_espnow_paired) {
-    if (_xiaoPeer) { delete _xiaoPeer; _xiaoPeer = nullptr; }
-    _xiaoPeer = new GotekPeer(_xiao_mac, ESPNOW_CHANNEL, WIFI_IF_STA, nullptr);
-    if (!_xiaoPeer->add_peer()) { delete _xiaoPeer; _xiaoPeer = nullptr; }
-  }
-  if (ok) g_espnow_xiao_done = true; else g_espnow_xiao_error = true;
+        Serial.printf("[HOME] sent %lu bytes, ack=%s\n",(unsigned long)sent,ok?"OK":"ERR");
+      } else Serial.printf("[HOME] TCP connect failed\n");
+    } else Serial.printf("[HOME] not sent - dongle kept for the other screen\n");
+  } else Serial.printf("[HOME] dongle not reached over the home Wi-Fi\n");
+  GotekHome::end();
+  g_espnow_xiao_done=ok;g_espnow_xiao_error=!ok;
   return ok;
 }
 
@@ -723,12 +699,7 @@ bool espnowSendDiskTo(const uint8_t* mac, uint32_t size) {
   return sendDiskCore(mac, DONGLE_AP_IP, size, 6000, false);   // multicast (hivemind): no take-over question
 }
 
-void espnowSendEject() {
-  GotekPeer* dst = _xiaoPeer ? _xiaoPeer : _bcastPeer;
-  if (!dst) return;
-  PktEject pkt = {}; pkt.type = PKT_DISK_EJECT;
-  dst->send_pkt((uint8_t*)&pkt, sizeof(pkt));
-}
+
 
 // ── Save writeback fetch (v4.8.0) — "FLING in reverse" ──────────────────────
 // Same radio dance as sendDiskCore, but sends the command escape and PULLS the
@@ -763,24 +734,76 @@ static void restoreEspNow() {
   }
 }
 
-bool espnowFetchSave(SavePersistCb persist) {
-  if (!g_espnow_paired || !persist) return false;
-  String ip = _xiao_ip.length() ? _xiao_ip : String(DONGLE_AP_IP);
-  Serial.printf("[SAVE] Fetching dirty sectors from %s\n", ip.c_str());
-
+static bool beginControl(String& ip){
   ESP_NOW.end();
+  if(GotekHome::enabled)return GotekHome::begin(ip);
+  if(!g_espnow_paired)return false;
   delay(100);
   WiFi.mode(WIFI_STA);
   delay(100);
-  WiFi.persistent(false);
-  WiFi.setAutoReconnect(false);
-  WiFi.disconnect(false, true);
+  WiFi.persistent(false);WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false,true);
   delay(200);
-  { String ss = dongleSsid(_xiao_mac); WiFi.begin(ss.c_str(), DONGLE_AP_PASS, ESPNOW_CHANNEL, (uint8_t*)_xiao_mac); }   // lab14s: real Wi-Fi name
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis()-t0 < 15000) delay(200);
-  if (WiFi.status() != WL_CONNECTED) { dongleSsidForget(); Serial.println("[SAVE] WiFi join failed"); restoreEspNow(); return false; }
-
+  { String ss=dongleSsid(_xiao_mac); WiFi.begin(ss.c_str(),DONGLE_AP_PASS,ESPNOW_CHANNEL,(uint8_t*)_xiao_mac); }   // lab14s: real Wi-Fi name
+  uint32_t start=millis();
+  while(WiFi.status()!=WL_CONNECTED && millis()-start<15000)delay(50);
+  if(WiFi.status()!=WL_CONNECTED){dongleSsidForget();Serial.println("[TCP] control link: WiFi join failed");return false;}
+  ip=_xiao_ip.length()?_xiao_ip:String(DONGLE_AP_IP);
+  return true;
+}
+static void endControl(){
+  if(GotekHome::enabled)GotekHome::end();
+  else restoreEspNow();
+}
+static bool requestOnNetwork(const String& ip,uint8_t cmd,uint8_t* reply,size_t length){
+  WiFiClient client;bool ok=false;
+  if(client.connect(ip.c_str(),DONGLE_TCP_PORT)){
+    uint8_t request[5]={255,255,255,255,cmd};
+    ok=client.write(request,5)==5 && readFull(client,reply,length,5000);
+    client.stop();
+  }
+  return ok;
+}
+static uint32_t le32(const uint8_t* p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
+static bool readStatus(const String& ip,uint8_t* reply){   // 21 bytes: "ST", version, load id, dirty count, ...
+  return requestOnNetwork(ip,2,reply,21) && reply[0]=='S' && reply[1]=='T' && reply[2]==1;
+}
+bool espnowSendEject(bool force,uint32_t loadId){
+  _claimCancelled=false;
+  String ip;bool ok=false;
+  if(beginControl(ip)){
+    uint8_t status[21];
+    if(loadId && readStatus(ip,status) && le32(status+3)!=loadId){
+      Serial.printf("[TCP] eject: the dongle holds another load now - left alone\n");ok=true;
+    }else if(!force || tcpClaim(ip.c_str())){   // a forced eject drops saves: ask first if they are another screen's
+      uint8_t reply=0;
+      ok=requestOnNetwork(ip,force?4:3,&reply,1) && reply==1;
+    }
+  }
+  endControl();
+  if(ok){g_dongle_loaded=false;g_espnow_dirty=false;}
+  return ok;
+}
+bool espnowPollStatus(){
+  String ip;if(!beginControl(ip)){endControl();return false;}
+  uint8_t reply[21];
+  if(!readStatus(ip,reply)){endControl();return false;}
+  g_espnow_xiao_last_seen=millis();g_espnow_dongle_caps=reply[2];
+  g_espnow_dirty_loadid=le32(reply+3);
+  g_espnow_dirty_count=(uint16_t)reply[7]|((uint16_t)reply[8]<<8);
+  g_espnow_dirty_size=le32(reply+17);
+  g_espnow_dirty=g_espnow_dirty_count!=0;
+  uint8_t caps[8];
+  if(requestOnNetwork(ip,CMD_GET_CAPS,caps,sizeof(caps)) && caps[0]=='G' && caps[1]=='C' && caps[2]==1){
+    g_espnow_dongle_board=le32(caps+4)>=1802240?1:0;g_dongle_loaded=caps[3]!=0;
+  }
+  endControl();return true;
+}
+bool espnowFetchSave(SavePersistCb persist){
+  if(!persist)return false;
+  String ip;
+  if(!beginControl(ip)){endControl();return false;}
+  Serial.printf("[SAVE] Fetching dirty sectors from %s\n", ip.c_str());
   WiFiClient client;
   bool okAll = false;
   uint8_t* mapBuf = nullptr; uint8_t* packed = nullptr;
@@ -792,7 +815,8 @@ bool espnowFetchSave(SavePersistCb persist) {
       uint32_t loadId  = (uint32_t)hdr[4] | ((uint32_t)hdr[5]<<8) | ((uint32_t)hdr[6]<<16) | ((uint32_t)hdr[7]<<24);
       uint32_t imgSize = (uint32_t)hdr[8] | ((uint32_t)hdr[9]<<8) | ((uint32_t)hdr[10]<<16) | ((uint32_t)hdr[11]<<24);
       uint16_t mapLen  = (uint16_t)hdr[12] | ((uint16_t)hdr[13]<<8);
-      if (GotekSaveGeometry::header(imgSize,mapLen)) {
+      if (imgSize==0 && mapLen==0) okAll = true;   // no disk in the dongle (it was restarted): nothing to save
+      else if (GotekSaveGeometry::header(imgSize,mapLen)) {
         mapBuf = (uint8_t*)malloc(mapLen);
         if (mapBuf && readFull(client,mapBuf,mapLen,5000) && GotekSaveGeometry::bitmap(imgSize,mapBuf,mapLen)) {
           uint32_t nSec = 0;
@@ -833,7 +857,7 @@ bool espnowFetchSave(SavePersistCb persist) {
   if (mapBuf) free(mapBuf);
   if (packed) free(packed);
 
-  restoreEspNow();
+  endControl();
   Serial.println("[NOW] ESP-NOW restored after save fetch");
   if (okAll) g_espnow_dirty = false;   // serviced; a fresh beacon re-raises if more arrives
   return okAll;

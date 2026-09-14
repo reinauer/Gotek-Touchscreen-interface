@@ -15,15 +15,15 @@
 //
 // What works here: SCAN dongles, single-dongle load (AP-direct 192.168.4.1),
 //   home-WiFi load (STA + mDNS gotekomega.local), hivemind fan-out (sequential
-//   AP-hop), and save-writeback fetch (escape 0x01 GET_SAVE).
-// What is stubbed (needs ESP-NOW, or a dongle HTTP call — flagged v2):
-//   eject-to-dongle, lock/unlock/unpair, live "online" heartbeat, board-caps (HD)
-//   detection. Loading is the critical path and is fully functional.
+//   AP-hop), save-writeback fetch, acknowledged eject and status polling (TCP escapes).
+// What is stubbed (needs ESP-NOW): lock/unlock/unpair.
+//   HD capability comes from the dongle's TCP capability command (espnowPollStatus).
 //
 // Build: use EITHER this file OR espnow_server_p4stub.cpp, never both (duplicate
 // symbols). Rename the stub to .bak and drop this in.
 
 #include "espnow_server.h"
+#include "../shared/home_wifi.h"
 #include "../shared/dongle_wifi.h"
 #include "../shared/save_geometry.h"
 #include <Arduino.h>
@@ -38,6 +38,9 @@
 void p4wifiLog(const char* s);
 static void P4LOG(const char* fmt, ...){ char b[200]; va_list ap; va_start(ap,fmt); vsnprintf(b,sizeof b,fmt,ap); va_end(ap); Serial.print(b); p4wifiLog(b); }
 
+void espnowSetHome(bool enabled,const String& ssid,const String& pass,const String& ip){
+  GotekHome::configure(enabled,ssid,pass,ip);
+}
 // ---------- State (same globals the UI reads) ----------
 volatile bool g_espnow_paired                = false;
 volatile bool g_espnow_xiao_ready            = false;
@@ -49,7 +52,7 @@ volatile bool     g_dongle_loaded            = false;
 volatile uint32_t g_dongle_load_id           = 0;
 volatile uint32_t g_dongle_img_size          = 0;
 volatile uint8_t  g_espnow_dongle_caps  = 0;
-volatile uint8_t  g_espnow_dongle_board = 0;   // stays 0 on P4 (no PAIR_REPLY) = DD-safe default
+volatile uint8_t  g_espnow_dongle_board = 0;   // DD-safe until TCP capabilities are read
 volatile uint32_t g_espnow_load_id      = 0;
 volatile bool     g_espnow_dirty        = false;
 volatile uint32_t g_espnow_dirty_loadid = 0;
@@ -199,8 +202,8 @@ String espnowGetXiaoMac() {
            _dongle_mac[3],_dongle_mac[4],_dongle_mac[5]);
   return String(buf);
 }
-// No ESP-NOW heartbeat on P4; "online" == we have a selected dongle. (v2: quick TCP /status probe.)
-bool espnowXiaoOnline() { return g_espnow_paired; }
+// TCP status polling supplies the heartbeat on this WiFi-only adapter.
+bool espnowXiaoOnline() { return g_espnow_xiao_last_seen && millis()-g_espnow_xiao_last_seen<30000; }
 
 bool espnowSendNotify(const String&, const String&, uint32_t) {
   g_espnow_xiao_ready = false; g_espnow_xiao_done = false; g_espnow_xiao_error = false;
@@ -241,6 +244,7 @@ static void tcpSendSetName(const char* ip){
 // 0x03 = another screen has a disk in me; 0x02 = another screen's saves are not handed back yet (both followed by
 // length + that screen's name). An older dongle answers 0x00 (unknown command) = go ahead (old behaviour).
 #define CMD_CLAIM 0x0A
+#define CMD_GET_CAPS 0x0F   // "GC", version, loaded, largest image (LE32). 0x07-0x0E belong to the fleet commands and CLAIM
 static ClaimAskCb _claimAsk = nullptr;
 static String     _myName   = "";
 static bool       _claimCancelled = false;
@@ -371,6 +375,7 @@ static int pullSavesOnLink(const String& ip){
 
 static bool sendDiskCore(const uint8_t* mac, const char* ipc, uint32_t size, uint32_t connectTimeoutMs, bool claim) {
   String ip = String(ipc && ipc[0] ? ipc : DONGLE_AP_IP);
+  _claimCancelled = false;
 
   if (!joinDongle(mac, connectTimeoutMs, "send")) { g_espnow_xiao_error = true; return false; }   // lab3-P4G7: real name + 2 tries
   P4LOG("[P4WIFI] send %lu bytes -> dongle %s:%d\n",(unsigned long)size, ip.c_str(), DONGLE_TCP_PORT);
@@ -391,7 +396,7 @@ static bool sendDiskCore(const uint8_t* mac, const char* ipc, uint32_t size, uin
   client.write(hdr, 4);
   uint32_t sent = 0; const size_t BUF = 4096; uint32_t ts=millis();
   while (sent < size) { size_t n = min((uint32_t)BUF, size-sent); size_t w = client.write(src+sent, n); if(!w){ P4LOG("[P4WIFI] write err at %lu bytes\n",(unsigned long)sent); break; } sent += w; }
-  client.clear();
+  client.flush();   // not clear(): that would throw away an answer that is already here
   P4LOG("[P4WIFI] sent %lu of %lu bytes in %lu ms\n",(unsigned long)sent,(unsigned long)size,(unsigned long)(millis()-ts));
 
   bool ok = false;
@@ -421,79 +426,39 @@ bool espnowSendDiskTo(const uint8_t* mac, uint32_t size) {
   return sendDiskCore(mac, DONGLE_AP_IP, size, 6000, false);   // hivemind fan-out: no take-over question (same as the S3)
 }
 
-// Home-WiFi transport: join the router (STA/DHCP), resolve the dongle via mDNS
-// gotekomega.local (or cached ioIp), push over TCP-3333. ioIp receives the resolved IP.
+// Home-WiFi transport: join the router (STA/DHCP), use the configured dongle address or resolve
+// gotekomega.local, push over TCP-3333. ioIp receives the resolved IP.
 bool espnowSendDiskHome(const String& ssid, const String& pass, String& ioIp, uint32_t size) {
-  if (ssid.length() == 0) { g_espnow_xiao_error = true; return false; }
-  P4LOG("[P4WIFI/HOME] joining '%s'\n", ssid.c_str());
-  WiFi.mode(WIFI_STA);
-  WiFi.persistent(false); WiFi.setAutoReconnect(false);
-  WiFi.disconnect(false, true); delay(200);
-  WiFi.begin(ssid.c_str(), pass.c_str());
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis()-t0 < 15000) { delay(200); Serial.print("."); }
-  Serial.println();
-
-  bool ok = false;
-  if (WiFi.status() == WL_CONNECTED) {
-    P4LOG("[P4WIFI/HOME] joined, IP %s\n", WiFi.localIP().toString().c_str());
-    String ip = ioIp;
-    if (MDNS.begin("gti-remote")) {
-      IPAddress r = MDNS.queryHost("gotekomega", 2500);
-      if ((uint32_t)r != 0) { ip = r.toString(); ioIp = ip; P4LOG("[P4WIFI/HOME] gotekomega.local -> %s\n", ip.c_str()); }
-      MDNS.end();
-    }
-    if (ip.length() > 0 && !tcpClaim(ip.c_str())) {   // lab15i-P4: take-over check (home Wi-Fi path too, as on the S3)
-      P4LOG("[P4WIFI/HOME] not sent - dongle kept for the other screen\n"); ip = "";
-    }
-    if (ip.length() > 0) {
-      tcpSendSetName(ip.c_str());   // wireless DSK fix: real filename+ext for the fling
+  GotekHome::configure(true,ssid,pass,ioIp);
+  _claimCancelled=false;
+  String ip; bool ok=false;
+  if(GotekHome::begin(ip)){
+    ioIp=ip;
+    if(tcpClaim(ip.c_str())){       // lab15i-P4: take-over question, same as the direct link
+      tcpSendSetName(ip.c_str());   // Preserve the image extension on home Wi-Fi too.
       WiFiClient client;
-      if (client.connect(ip.c_str(), DONGLE_TCP_PORT)) {
-        uint8_t* src = g_disk + ESPNOW_DATA_LBA * ESPNOW_SECTOR_SIZE;
-        uint8_t hdr[4] = { (uint8_t)(size>>24),(uint8_t)(size>>16),(uint8_t)(size>>8),(uint8_t)size };
-        client.write(hdr, 4);
-        uint32_t sent = 0; const size_t BUF = 4096;
-        while (sent < size) { size_t n = min((uint32_t)BUF, size-sent); size_t w = client.write(src+sent, n); if(!w) break; sent += w; }
-        client.clear();
-        t0 = millis(); while (!client.available() && millis()-t0 < 10000) delay(10);
-        if (client.available()) {
-          ok = (client.read() == 0x01);
-          if (ok) { uint32_t tid=millis(); uint8_t lid[4]; int got=0;
-            while (got<4 && millis()-tid<300){ if(client.available()) lid[got++]=client.read(); else delay(5); }
-            g_espnow_load_id = (got==4) ? ((uint32_t)lid[0]|((uint32_t)lid[1]<<8)|((uint32_t)lid[2]<<16)|((uint32_t)lid[3]<<24)) : 0;
-          }
+      if(client.connect(ip.c_str(),DONGLE_TCP_PORT)){
+        uint8_t header[4]={(uint8_t)(size>>24),(uint8_t)(size>>16),(uint8_t)(size>>8),(uint8_t)size};
+        uint32_t sent=0;
+        if(client.write(header,4)==4){
+          const uint8_t* data=g_disk+ESPNOW_DATA_LBA*ESPNOW_SECTOR_SIZE;
+          while(sent<size){size_t n=min((uint32_t)4096,size-sent);size_t w=client.write(data+sent,n);if(!w)break;sent+=w;}
         }
+        uint8_t ack[5];uint32_t got=0,start=millis();
+        while(sent==size && got<5 && millis()-start<10000){
+          if(client.available())ack[got++]=client.read();
+          else if(!client.connected())break;else delay(5);
+        }
+        ok=sent==size && got==5 && ack[0]==1;
+        if(ok)g_espnow_load_id=(uint32_t)ack[1]|((uint32_t)ack[2]<<8)|((uint32_t)ack[3]<<16)|((uint32_t)ack[4]<<24);
         client.stop();
-        P4LOG("[P4WIFI/HOME] sent %lu bytes ack=%s\n",(unsigned long)sent, ok?"OK":"ERR");
+        P4LOG("[P4WIFI/HOME] sent %lu bytes, ack=%s\n",(unsigned long)sent,ok?"OK":"ERR");
       } else P4LOG("[P4WIFI/HOME] TCP connect failed\n");
-    } else P4LOG("[P4WIFI/HOME] dongle not found (mDNS + no cached IP)\n");
-  } else P4LOG("[P4WIFI/HOME] home join failed\n");
-
-  WiFi.disconnect(); delay(50);
-  if (ok) g_espnow_xiao_done = true; else g_espnow_xiao_error = true;
+    } else P4LOG("[P4WIFI/HOME] not sent - dongle kept for the other screen\n");
+  } else P4LOG("[P4WIFI/HOME] dongle not reached over the home Wi-Fi\n");
+  GotekHome::end(true);
+  g_espnow_xiao_done=ok;g_espnow_xiao_error=!ok;
   return ok;
-}
-
-void espnowSendEject() {
-  // lab3-P4G7: real eject over Wi-Fi - join, pull the game saves back, then CMD_EJECT 0x03 (0x04 = force, only after a
-  // clean save pull). Was a no-op on the P4 (the dongle kept the disk until the next load replaced it).
-  g_p4_eject_result = -1; g_p4_saved_secs = 0;
-  if (!g_espnow_paired) return;
-  String ip = String(DONGLE_AP_IP);
-  if (!joinDongle(_dongle_mac, 12000, "eject")) { g_p4_eject_result = 0; return; }
-  int r = _diskOut ? pullSavesOnLink(ip) : 0; g_p4_saved_secs = r;
-  WiFiClient c;
-  if (c.connect(ip.c_str(), DONGLE_TCP_PORT)) {
-    uint8_t esc[5]={0xFF,0xFF,0xFF,0xFF,(uint8_t)(r>=0?0x04:0x03)}; c.write(esc,5);
-    uint32_t t0=millis(); while(!c.available() && millis()-t0<3000) delay(5);
-    int a = c.available() ? c.read() : -1;
-    g_p4_eject_result = (a==0x01) ? 1 : (a==0x02 ? 2 : 0);
-    P4LOG("[P4WIFI] eject: dongle answered %s\n", a==0x01?"ejected":(a==0x02?"kept the disk - unsaved writes":"nothing"));
-    c.stop(); delay(20);
-  } else { P4LOG("[P4WIFI] eject: TCP connect failed\n"); g_p4_eject_result = 0; }
-  if (g_p4_eject_result==1) _diskOut = false;
-  WiFi.disconnect(); delay(50);
 }
 
 // ── Lock/unlock/unpair are ESP-NOW control — unavailable on P4 WiFi-only (v2: dongle HTTP). ──
@@ -510,13 +475,70 @@ void espnowForgetActive(const uint8_t* mac){
 }
 
 // ── Save writeback fetch — AP-direct join + escape 0x01 GET_SAVE (WiFi part of the JC path) ──
+static bool beginControl(String& ip,const char* why){
+  if(GotekHome::enabled)return GotekHome::begin(ip);
+  if(!g_espnow_paired)return false;
+  ip=DONGLE_AP_IP;
+  return joinDongle(_dongle_mac,15000,why);
+}
+static void endControl(){
+  if(GotekHome::enabled)GotekHome::end(true);
+  else{WiFi.disconnect();delay(50);}
+}
+static bool requestOnNetwork(const String& ip,uint8_t cmd,uint8_t* reply,size_t length){
+  WiFiClient client;bool ok=false;
+  if(client.connect(ip.c_str(),DONGLE_TCP_PORT)){
+    uint8_t request[5]={255,255,255,255,cmd};
+    ok=client.write(request,5)==5 && readFullP(client,reply,length,5000);
+    client.stop();
+  }
+  return ok;
+}
+static uint32_t le32(const uint8_t* p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
+static bool readStatus(const String& ip,uint8_t* reply){   // 21 bytes: "ST", version, load id, dirty count, ...
+  return requestOnNetwork(ip,2,reply,21) && reply[0]=='S' && reply[1]=='T' && reply[2]==1;
+}
+bool espnowSendEject(bool force,uint32_t loadId){
+  _claimCancelled=false;
+  g_p4_eject_result=0;
+  String ip;bool ok=false;
+  if(beginControl(ip,"eject")){
+    uint8_t status[21];
+    if(loadId && readStatus(ip,status) && le32(status+3)!=loadId){
+      P4LOG("[P4WIFI] eject: the dongle holds another load now - left alone\n");ok=true;
+    }else if(!force || tcpClaim(ip.c_str())){   // a forced eject drops saves: ask first if they are another screen's
+      uint8_t reply=0;
+      ok=requestOnNetwork(ip,force?4:3,&reply,1) && reply==1;
+      g_p4_eject_result=ok?1:(reply==2?2:0);
+      P4LOG("[P4WIFI] eject: dongle answered %s\n",ok?"ejected":(reply==2?"kept the disk - unsaved writes":"nothing"));
+    }
+  }
+  endControl();
+  if(ok){g_dongle_loaded=false;g_espnow_dirty=false;_diskOut=false;}
+  return ok;
+}
+bool espnowPollStatus(){
+  String ip;if(!beginControl(ip,"status")){endControl();return false;}
+  uint8_t reply[21];
+  if(!readStatus(ip,reply)){endControl();return false;}
+  g_espnow_xiao_last_seen=millis();g_espnow_dongle_caps=reply[2];
+  g_espnow_dirty_loadid=le32(reply+3);
+  g_espnow_dirty_count=(uint16_t)reply[7]|((uint16_t)reply[8]<<8);
+  g_espnow_dirty_size=le32(reply+17);
+  g_espnow_dirty=g_espnow_dirty_count!=0;
+  uint8_t caps[8];
+  if(requestOnNetwork(ip,CMD_GET_CAPS,caps,sizeof(caps)) && caps[0]=='G' && caps[1]=='C' && caps[2]==1){
+    g_espnow_dongle_board=le32(caps+4)>=1802240?1:0;g_dongle_loaded=caps[3]!=0;
+  }
+  endControl();return true;
+}
 bool espnowFetchSave(SavePersistCb persist) {
-  // lab3-P4G7: same join as a send (it used the plain "GotekOMEGA" name, which every Webby 1.6.8+ dongle refuses)
-  if (!g_espnow_paired || !persist) return false;
+  if (!persist) return false;
   if (!_persistCb) _persistCb = persist;
-  String ip = _dongle_ip.length() ? _dongle_ip : String(DONGLE_AP_IP);
-  if (!joinDongle(_dongle_mac, 15000, "save pull")) return false;
+  String ip;
+  if (!beginControl(ip,"save pull")) { endControl(); return false; }
   int r = pullSavesOnLink(ip); g_p4_saved_secs = r;
-  WiFi.disconnect(); delay(50);
+  endControl();
+  if (r >= 0) g_espnow_dirty = false;
   return r >= 0;
 }

@@ -544,6 +544,7 @@ static bool tcpClaim(const char* ip){          // true = go ahead and send
 static void restoreEspNow();   // defined below (save fetch section)
 
 static bool sendDiskCore(const uint8_t* mac, const char* ipc, uint32_t size, uint32_t connectTimeoutMs, bool claim) {
+  _claimCancelled = false;
   String ip = String(ipc);
   Serial.printf("[TCP] Connecting to XIAO at %s:%d\n", ip.c_str(), DONGLE_TCP_PORT);
 
@@ -632,7 +633,7 @@ static bool sendDiskCore(const uint8_t* mac, const char* ipc, uint32_t size, uin
     if (written == 0) { Serial.println("[TCP] Write error"); break; }
     sent += written;
   }
-  client.clear();
+  client.flush();
   Serial.printf("[TCP] Sent %lu bytes\n", (unsigned long)sent);
 
   // Wait for XIAO to confirm (single byte: 0x01=OK, 0x00=ERROR)
@@ -759,7 +760,7 @@ bool espnowSendDiskHome(const String& ssid, const String& pass, String& ioIp, ui
         client.write(hdr, 4);
         uint32_t sent = 0; const size_t BUF = 4096;
         while (sent < size) { size_t n = min((uint32_t)BUF, size-sent); size_t w = client.write(src+sent, n); if (!w) break; sent += w; }
-        client.clear();
+        client.flush();
         t0 = millis(); while (!client.available() && millis()-t0 < 10000) delay(10);
         if (client.available()) {
           ok = (client.read() == 0x01);
@@ -802,13 +803,6 @@ bool espnowSendDiskTo(const uint8_t* mac, uint32_t size) {
   return sendDiskCore(mac, DONGLE_AP_IP, size, 6000, false);   // multicast (hivemind): no take-over question
 }
 
-void espnowSendEject() {
-  GotekPeer* dst = _xiaoPeer ? _xiaoPeer : _bcastPeer;
-  if (!dst) return;
-  PktEject pkt = {}; pkt.type = PKT_DISK_EJECT;
-  dst->send_pkt((uint8_t*)&pkt, sizeof(pkt));
-}
-
 // ── Save writeback fetch (v4.8.0) — "FLING in reverse" ──────────────────────
 // Same radio dance as sendDiskCore, but sends the command escape and PULLS the
 // dirty sectors. The persist callback runs while the socket is open; only its
@@ -840,6 +834,45 @@ static void restoreEspNow() {
     _xiaoPeer = new GotekPeer(_xiao_mac, ESPNOW_CHANNEL, WIFI_IF_STA, nullptr);
     if (!_xiaoPeer->add_peer()) { delete _xiaoPeer; _xiaoPeer = nullptr; }
   }
+}
+
+// ── Acknowledged eject, over the paired dongle's own AP ─────────────────────
+// ESP-NOW's PKT_DISK_EJECT gets no answer, so a lost packet left the old disk in the Amiga while the screen said
+// "empty". TCP CMD_EJECT answers 0x01 = out, 0x02 = unsaved saves (kept), 0x05 = not an owner.
+static bool dongleAsk(const String& ip, uint8_t cmd, uint8_t* reply, size_t n) {
+  WiFiClient c; bool ok = false;
+  if (c.connect(ip.c_str(), DONGLE_TCP_PORT)) {
+    const uint8_t esc[5] = {0xFF,0xFF,0xFF,0xFF, cmd};
+    ok = c.write(esc, 5) == 5 && readFull(c, reply, n, 5000);
+    c.stop();
+  }
+  return ok;
+}
+bool espnowSendEject(bool force, uint32_t loadId) {
+  _claimCancelled = false;
+  if (!g_espnow_paired) return false;
+  const String ip = _xiao_ip.length() ? _xiao_ip : String(DONGLE_AP_IP);
+  ESP_NOW.end(); delay(100);
+  WiFi.mode(WIFI_STA); delay(100);
+  WiFi.persistent(false); WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, true); delay(200);
+  { String ss = dongleSsid(_xiao_mac); WiFi.begin(ss.c_str(), donglePass(_xiao_mac), ESPNOW_CHANNEL, (uint8_t*)_xiao_mac); }
+  const uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis()-t0 < 15000) delay(50);
+  bool ok = false;
+  if (WiFi.status() == WL_CONNECTED) {
+    uint8_t st[21], r = 0;   // GET_STATUS: "ST", version, load id (LE32), dirty count, ...
+    if (loadId && dongleAsk(ip, 0x02, st, sizeof st) && st[0]=='S' && st[1]=='T' &&
+        ((uint32_t)st[3] | ((uint32_t)st[4]<<8) | ((uint32_t)st[5]<<16) | ((uint32_t)st[6]<<24)) != loadId) {
+      Serial.println("[TCP] eject: the dongle holds another load now - left alone"); ok = true;
+    } else if (!force || tcpClaim(ip.c_str())) {   // a forced eject drops saves: ask first if they are another screen's
+      ok = dongleAsk(ip, force ? 0x04 : 0x03, &r, 1) && r == 0x01;
+      if (r == 0x05) g_espnow_lock_refused = true;
+    }
+  } else { dongleSsidForget(); Serial.println("[TCP] eject: WiFi join failed"); }
+  restoreEspNow();
+  if (ok) { g_dongle_loaded = false; g_espnow_dirty = false; }
+  return ok;
 }
 
 // ── lock-b: owner commands to the paired dongle (Webby 1.6.13, TCP 3333 escape 0xFFFFFFFF + cmd) ──
@@ -933,7 +966,8 @@ bool saveExchange(WiFiClient& client, SavePersistCb persist, uint32_t replyMs, u
       uint32_t loadId  = (uint32_t)hdr[4] | ((uint32_t)hdr[5]<<8) | ((uint32_t)hdr[6]<<16) | ((uint32_t)hdr[7]<<24);
       uint32_t imgSize = (uint32_t)hdr[8] | ((uint32_t)hdr[9]<<8) | ((uint32_t)hdr[10]<<16) | ((uint32_t)hdr[11]<<24);
       uint16_t mapLen  = (uint16_t)hdr[12] | ((uint16_t)hdr[13]<<8);
-      if (GotekSaveGeometry::header(imgSize,mapLen)) {
+      if (imgSize == 0 && mapLen == 0) okAll = persist(loadId, 0, nullptr, 0, nullptr, 0);   // no disk in it (it was restarted): nothing to save
+      else if (GotekSaveGeometry::header(imgSize,mapLen)) {
         mapBuf = (uint8_t*)malloc(mapLen);
         if (mapBuf && readFull(client, mapBuf, mapLen, replyMs) && GotekSaveGeometry::bitmap(imgSize,mapBuf,mapLen)) {
           uint32_t nSec = 0;

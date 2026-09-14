@@ -6080,10 +6080,12 @@ static bool svFlushStandalone(){
   return ok;
 }
 // Wireless persist callback — runs inside espnowFetchSave, between CRC-verify and ack.
+static bool g_sv_wl_gone=false;                         // the dongle holds another load now: nothing of ours to save there
 static bool svPersistWireless(uint32_t load_id,uint32_t img_size,const uint8_t*map,uint16_t mapLen,const uint8_t*packed,uint32_t nSec){
   if(g_saves_mode==0)return false;
+  if(img_size==0&&nSec==0)return true;                                // the dongle is empty (it was restarted): nothing to save
   if(!g_sv_wl_path.length())return false;                             // no mapping (multicast / pre-save FLING)
-  if(g_sv_wl_loadid&&load_id&&g_sv_wl_loadid!=load_id)return false;   // stale — not the disk we flung
+  if(g_sv_wl_loadid&&load_id&&g_sv_wl_loadid!=load_id){g_sv_wl_gone=true;return false;}   // stale — not the disk we flung
   File source=SD_MMC.open(g_sv_wl_path,FILE_READ);
   if(!source || source.size()!=img_size){source.close();return false;}
   source.close();
@@ -6109,14 +6111,25 @@ static bool svFetchWireless(){
   if(!g_wireless_mode||!g_espnow_started||!espnowIsPaired())return false;
   gfx_fillRect(0,VH/2-24,VW,48,COL_ACCENT);gfx_setTextSize(2);gfx_setTextColor(TFT_WHITE,COL_ACCENT);
   {const char*m="SAVING GAME...";int tw=gfx_textWidth(m);gfx_setCursor((VW-tw)/2,VH/2-8);gfx_print(m);}gfx_flush();
+  g_sv_wl_gone=false;
   bool ok=espnowFetchSave(svPersistWireless);
   if(g_car_active)drawCarousel();else drawFullUI();
   gfx_flush();
+  if(!ok && g_sv_wl_gone){                       // taken over by another screen: its saves stay on the dongle, ours went with our disk
+    g_sv_wl_path="";g_espnow_dirty=false;        // (g_sv_wl_loadid stays: it keeps an eject off the other screen's disk)
+    svToast("DONGLE HOLDS ANOTHER DISK NOW");return true;
+  }
   if(ok){String nm=g_sv_wl_path.length()?basenameNoExt(filenameOnly(g_sv_wl_path)):String("disk");svToast("SAVED: "+nm);}
   else svToast("SAVE FETCH FAILED");
   return ok;
 }
 
+// The paired dongle has to answer before its disk counts as ejected - when there is one: a disk this screen sent it, or
+// one its heartbeat reports. With neither, a dongle that is switched off must not block the drive on the cable.
+static bool dongleHoldsDisk(){
+  return g_wireless_mode&&g_espnow_started&&espnowIsPaired()&&
+         (g_sv_wl_path.length()||g_sv_wl_loadid||(g_dongle_loaded&&espnowXiaoOnline()));
+}
 // Freeze USB before the final save so no write can race the change.
 static bool svPrepareChange(){
   bool wasOnline=g_usb_online;
@@ -6128,6 +6141,9 @@ static bool svPrepareChange(){
   if(g_wireless_mode && g_espnow_started && espnowIsPaired() && (g_espnow_dirty || g_sv_wl_path.length()) && !svFetchWireless()){   // fleet mode: fdFetchFirst asks the FluxDrive
     if(wasOnline)hardAttach();
     return false;
+  }
+  if(g_saves_mode==0 && dongleHoldsDisk() && !espnowSendEject(true,g_sv_wl_loadid)){
+    if(wasOnline)hardAttach();svToast("EJECT FAILED - DISK RETAINED");return false;
   }
   return true;
 }
@@ -6781,6 +6797,7 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
     char nb[121]; fdSendName(gm.name.c_str(),gm.disk_count,dk,nb,sizeof nb); g_loaded_display=nb; }
   if(g_lastused&&g_loaded_game_idx>=0&&g_loaded_game_idx<(int)g_games.size())writeLastUsed(g_files[g_games[g_loaded_game_idx].first_file_idx]);   // remember this game for next boot
   if(g_sel>=0&&g_sel<(int)g_games.size()){if(g_games[g_sel].plays<65535)g_games[g_sel].plays++;saveStats();}
+  bool xferOk=true;   // the disk also reached the dongle (the panel's own port has it either way)
   if(g_wireless_mode&&g_espnow_started){
     // 1.6.3 wireless DSK fix: tell the dongle the FAT12 name+extension to build,
     // matching what standalone would use (getOutputFilename / real name for GEN),
@@ -6793,19 +6810,20 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
       for(int i=0;i<mcN;i++){
         gfx_setTextSize(1);gfx_setTextColor(TFT_CYAN,COL_PANEL);gfx_fillRect(4,MSG_Y+24,150,12,COL_PANEL);
         gfx_setCursor(6,MSG_Y+26);gfx_print("Multicast "+String(i+1)+"/"+String(mcN));gfx_flush();
-        espnowSendDiskTo(mcMacs[i],copied);
+        if(!espnowSendDiskTo(mcMacs[i],copied)) xferOk=false;
       }
+      if(!xferOk) svToast("TRANSFER FAILED");
     } else if(g_link_home && g_home_ssid.length()){         // 5.8.6: home-WiFi transport — route via the router to the dongle's gotek.local
       String prevIp=g_dongle_home_ip;
       if(espnowSendDiskHome(g_home_ssid,g_home_pass,g_dongle_home_ip,copied)){
         g_sv_wl_path=loadPath;g_sv_wl_loadid=g_espnow_load_id;g_sv_wl_orig=adfPath;g_sv_wl_tag=wlTag;   // lab15i
-      } else if(espnowClaimCancelled()) svToast(g_espnow_lock_refused?"NOT SENT - dongle is locked to another screen":"NOT SENT - dongle kept for the other screen");   /* lock-a */   // lab14s
+      } else{ xferOk=false; svToast(!espnowClaimCancelled()?"TRANSFER FAILED":g_espnow_lock_refused?"NOT SENT - dongle is locked to another screen":"NOT SENT - dongle kept for the other screen"); }   /* lock-a */   // lab14s
       if(g_dongle_home_ip!=prevIp&&g_dongle_home_ip.length())saveConfigKey("DONGLE_HOME_IP",g_dongle_home_ip);  // persist the verified IP for next time (pf4c: only changes after a good send)
     } else if(espnowIsPaired()){                            // single paired dongle — unchanged
       espnowSendNotify(g_loaded_name,g_mode==MODE_ADF?"ADF":g_mode==MODE_DSK?"DSK":"GEN",copied);
       if(espnowSendDisk(copied)){                           // v4.8.0: remember what we flung, keyed by the dongle's load_id
         g_sv_wl_path=loadPath;g_sv_wl_loadid=g_espnow_load_id;g_sv_wl_orig=adfPath;g_sv_wl_tag=wlTag;   // lab15i
-      } else if(espnowClaimCancelled()) svToast(g_espnow_lock_refused?"NOT SENT - dongle is locked to another screen":"NOT SENT - dongle kept for the other screen");   /* lock-a */   // lab14s
+      } else{ xferOk=false; svToast(!espnowClaimCancelled()?"TRANSFER FAILED":g_espnow_lock_refused?"NOT SENT - dongle is locked to another screen":"NOT SENT - dongle kept for the other screen"); }   /* lock-a */   // lab14s
     }
   }
   // #console: a staged disk in LAN-fleet mode goes to a dongle, not to our own USB port.
@@ -6840,7 +6858,8 @@ static bool doLoadSelected(const String&adfPath,const String&freshId,bool*sent,i
     }
     drawFullUI();gfx_flush();return true;   // a modal owned the screen; repaint all of it
   }
-  drawStatusBar();drawListAndStrip();gfx_flush();return true;
+  if(!xferOk)drawFullUI();   // the load screen is still up: repaint all of it
+  drawStatusBar();drawListAndStrip();gfx_flush();return xferOk;
 }
 
 // fd2: START FRESH asks first, laid out as claimAskUI: the game, whose save goes (who: the FluxDrive's name, or "cable save"
@@ -7105,11 +7124,16 @@ static void hFdSndBuf(){
 }
 
 static bool doUnload(){
+  const bool wasOnline=g_usb_online;
   if(!svPrepareChange())return false;
   // v4.8.0: EJECT is a save point — drain before the disk goes away
   // (v4.8.1: own-disk flush in any mode)
+  if(g_saves_mode!=0&&dongleHoldsDisk()&&!espnowSendEject(false,g_sv_wl_loadid)){   // SAVES=OFF: svPrepareChange ejected it already
+    if(wasOnline)hardAttach();svToast("EJECT FAILED - DISK RETAINED");return false;
+  }
+  g_sv_wl_path="";g_sv_wl_loadid=0;g_sv_wl_tag="";g_sv_wl_orig="";
   g_loaded=false;g_loaded_name="";g_loaded_display="";g_img_bytes=0;g_pfTargetName="";g_loaded_path="";g_loaded_orig="";g_loaded_game_idx=-1;g_loaded_disk_idx=-1;svDirtyReset();g_alias=false;   // 5.9.37: drop any alias mapping
-  if(g_wireless_mode&&g_espnow_started&&espnowIsPaired())espnowSendEject();drawStatusBar();drawListAndStrip();gfx_flush();return true;}
+  drawStatusBar();drawListAndStrip();gfx_flush();return true;}
 // EJECT on the touchscreen (cover, action strip, reel, tap-to-load). Fleet mode with a FluxDrive target: that FluxDrive
 // is told first (fleetEjectTarget), whether or not this panel staged its disk; then this panel's staging goes, as before.
 // doUnload() itself stays this panel only: the web page calls it inside a request handler (which must not block), a

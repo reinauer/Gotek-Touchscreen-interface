@@ -4973,10 +4973,11 @@ static bool svFlushStandalone(){
   return ok;
 }
 // Wireless persist callback — runs inside espnowFetchSave, between CRC-verify and ack.
+static bool g_sv_wl_gone=false;                         // the dongle holds another load now: nothing of ours to save there
 static bool svPersistWireless(uint32_t load_id,uint32_t img_size,const uint8_t*map,uint16_t mapLen,const uint8_t*packed,uint32_t nSec){
   if(g_saves_mode==0)return false;
   if(!g_sv_wl_path.length())return false;                             // no mapping (multicast / pre-save FLING)
-  if(g_sv_wl_loadid&&load_id&&g_sv_wl_loadid!=load_id)return false;   // stale — not the disk we flung
+  if(g_sv_wl_loadid&&load_id&&g_sv_wl_loadid!=load_id){g_sv_wl_gone=true;return false;}   // stale — not the disk we flung
   File source=SD_MMC.open(g_sv_wl_path,FILE_READ);
   if(!source || source.size()!=img_size){source.close();return false;}
   source.close();
@@ -4998,13 +4999,20 @@ static bool svPersistWireless(uint32_t load_id,uint32_t img_size,const uint8_t*m
 }
 // Wireless fetch driver: overlay + dance + repaint. Called from loop/interlocks.
 static bool svFetchWireless(){
+  espnowSetHome(g_link_home,g_home_ssid,g_home_pass,g_dongle_home_ip);
+
   if(g_saves_mode==0){g_espnow_dirty=false;return true;}                   // SAVES=OFF: ignore beacons
-  if(!g_wireless_mode||!g_espnow_started||!espnowIsPaired())return false;
+  if(!g_wireless_mode||(!g_link_home && (!g_espnow_started||!espnowIsPaired())))return false;
   gfx_fillRect(0,VH/2-24,VW,48,COL_ACCENT);gfx_setTextSize(2);gfx_setTextColor(TFT_WHITE,COL_ACCENT);
   {const char*m="SAVING GAME...";int tw=gfx_textWidth(m);gfx_setCursor((VW-tw)/2,VH/2-8);gfx_print(m);}gfx_flush();
+  g_sv_wl_gone=false;
   bool ok=espnowFetchSave(svPersistWireless);
   if(g_car_active)drawCarousel();else drawFullUI();
   gfx_flush();
+  if(!ok && g_sv_wl_gone){                       // taken over by another screen: its saves stay on the dongle, ours went with our disk
+    g_sv_wl_path="";g_espnow_dirty=false;        // (g_sv_wl_loadid stays: it keeps an eject off the other screen's disk)
+    svToast("DONGLE HOLDS ANOTHER DISK NOW");return true;
+  }
   if(ok){String nm=g_sv_wl_path.length()?basenameNoExt(filenameOnly(g_sv_wl_path)):String("disk");svToast("SAVED: "+nm);}
   else svToast("SAVE FETCH FAILED");
   return ok;
@@ -5012,6 +5020,7 @@ static bool svFetchWireless(){
 
 // Freeze USB before the final save so no write can race the change.
 static bool svPrepareChange(){
+  espnowSetHome(g_link_home,g_home_ssid,g_home_pass,g_dongle_home_ip);
   bool wasOnline=g_usb_online;
   if(wasOnline)hardDetach();
   if(!svFlushStandalone()){
@@ -5021,6 +5030,9 @@ static bool svPrepareChange(){
   if(g_wireless_mode && (g_espnow_dirty || g_sv_wl_path.length()) && !svFetchWireless()){
     if(wasOnline)hardAttach();
     return false;
+  }
+  if(g_wireless_mode && g_saves_mode==0 && (g_link_home||espnowIsPaired()) && !espnowSendEject(true,g_sv_wl_loadid)){
+    if(wasOnline)hardAttach();return false;
   }
   return true;
 }
@@ -5060,13 +5072,16 @@ static bool claimAskUI(bool dirty, const char* who){
 }
 
 static bool doLoadSelected(const String&adfPath){
+  espnowSetHome(g_link_home,g_home_ssid,g_home_pass,g_dongle_home_ip);
+  if(g_wireless_mode && g_link_home && isHDImage(adfPath))espnowPollStatus();
+
   // v4.9 / v5.x: HD (1.76MB) over wireless is now gated by the dongle's advertised
   // capability (pad[1] of the pairing reply). An HD-capable XIAO (2MB ramdisk,
   // g_espnow_dongle_board==1) may receive it; the Super Mini and old DD-only
   // dongles (board 0) still can't hold it, so they stay blocked. Multicast/
   // Hivemind stays blocked too (a mixed fleet may include a DD dongle).
   // Standalone HD load (cable) is unaffected either way.
-  bool hdDongleReady = espnowIsPaired() && g_espnow_dongle_board==1 && !g_hivemind;
+  bool hdDongleReady = (g_link_home || espnowIsPaired()) && g_espnow_dongle_board==1 && !g_hivemind;
   if(g_wireless_mode && g_mode==MODE_ADF && isHDImage(adfPath) && !hdDongleReady){
     gfx_fillRect(0,STATUS_H,COVER_W,VH-STATUS_H-BOTTOM_H,COL_PANEL);
     gfx_setTextSize(1);gfx_setTextColor(0xE8C4,COL_PANEL);gfx_setCursor(6,STATUS_H+16);gfx_print(T(L_HD_NO_WIRELESS));
@@ -5184,25 +5199,25 @@ static bool doLoadSelected(const String&adfPath){
     { String fn = (g_mode==MODE_GEN) ? filenameOnly(adfPath)
                                      : (basenameNoExt(filenameOnly(adfPath)) + (g_mode==MODE_ADF ? ".adf" : ".dsk"));
       espnowSetFlingName(fn); }
-    if(mcN>0&&g_hivemind){                                  // multicast: fan the disk out to every MuCa- dongle in turn (v4.8.1: only when HIVEMIND=ON)
+    if(!g_link_home && mcN>0&&g_hivemind){                                  // multicast: fan the disk out to every MuCa- dongle in turn (v4.8.1: only when HIVEMIND=ON)
       g_sv_wl_path="";g_sv_wl_loadid=0;g_sv_wl_tag="";g_sv_wl_orig="";   // Hivemind saves: PINNED — no writeback mapping for multicast
       for(int i=0;i<mcN;i++){
         gfx_setTextSize(1);gfx_setTextColor(TFT_CYAN,COL_PANEL);gfx_fillRect(4,STATUS_H+24,150,12,COL_PANEL);
         gfx_setCursor(6,STATUS_H+26);gfx_print("Multicast "+String(i+1)+"/"+String(mcN));gfx_flush();
-        espnowSendDiskTo(mcMacs[i],copied);
+        if(!espnowSendDiskTo(mcMacs[i],copied)){svToast("TRANSFER FAILED");return false;}
       }
     } else if(g_link_home && g_home_ssid.length()){         // 5.8.6: home-WiFi transport — route via the router to the dongle's gotek.local
       String prevIp=g_dongle_home_ip;
       if(espnowSendDiskHome(g_home_ssid,g_home_pass,g_dongle_home_ip,copied)){
         g_sv_wl_path=loadPath;g_sv_wl_loadid=g_espnow_load_id;g_sv_wl_orig=adfPath;g_sv_wl_tag=wlTag;   // lab15i
-      } else if(espnowClaimCancelled()) svToast("NOT SENT - dongle kept for the other screen");   // lab14s
+      }else{svToast(espnowClaimCancelled()?"NOT SENT - dongle kept for the other screen":"TRANSFER FAILED");return false;}   // lab14s: or the user said no to a take-over
       if(g_dongle_home_ip!=prevIp&&g_dongle_home_ip.length())saveConfigKey("DONGLE_HOME_IP",g_dongle_home_ip);  // persist the resolved IP for next time
     } else if(espnowIsPaired()){                            // single paired dongle — unchanged
       espnowSendNotify(g_loaded_name,g_mode==MODE_ADF?"ADF":g_mode==MODE_DSK?"DSK":"GEN",copied);
       if(espnowSendDisk(copied)){                           // v4.8.0: remember what we flung, keyed by the dongle's load_id
         g_sv_wl_path=loadPath;g_sv_wl_loadid=g_espnow_load_id;g_sv_wl_orig=adfPath;g_sv_wl_tag=wlTag;   // lab15i
-      } else if(espnowClaimCancelled()) svToast("NOT SENT - dongle kept for the other screen");   // lab14s
-    }
+      }else{svToast(espnowClaimCancelled()?"NOT SENT - dongle kept for the other screen":"TRANSFER FAILED");return false;}   // lab14s: or the user said no to a take-over
+    }else{svToast("NO DONGLE SELECTED");return false;}
   }
   drawStatusBar();drawListAndCover();gfx_flush();return true;
 }
@@ -5262,10 +5277,15 @@ static bool doLoadWebdav(const String&remotePath,const String&showName){
 
 static bool doUnload(){
   if(!svPrepareChange())return false;
+  if(g_wireless_mode && (g_link_home||espnowIsPaired()) && !espnowSendEject(g_saves_mode==0,g_sv_wl_loadid)){
+    if(g_loaded)hardAttach();svToast("EJECT FAILED - DISK RETAINED");return false;
+  }
+  g_sv_wl_path="";g_sv_wl_loadid=0;g_sv_wl_tag="";g_sv_wl_orig="";
+
   // v4.8.0: EJECT is a save point — drain before the disk goes away
   // (v4.8.1: own-disk flush in any mode)
   hardDetach();g_loaded=false;g_loaded_name="";g_loaded_path="";g_loaded_orig="";g_loaded_game_idx=-1;g_loaded_disk_idx=-1;svDirtyReset();g_alias=false;   // 5.9.37: drop any alias mapping
-  if(g_wireless_mode&&g_espnow_started&&espnowIsPaired())espnowSendEject();drawStatusBar();drawListAndCover();gfx_flush();return true;
+  drawStatusBar();drawListAndCover();gfx_flush();return true;
 }
 
 // Expand the zero-RLE embedded ADF straight into the RAM-disk data area. No SD needed.
@@ -7392,9 +7412,16 @@ void loop(){
 
   // ── Save-game housekeeping (v4.8.0) — runs in list AND carousel mode ──
   if(!touch){
+    static uint32_t lastStatusPoll=0;
+    if(g_wireless_mode && g_link_home && g_sv_wl_path.length() &&
+       now-lastStatusPoll>=10000 && now-g_last_touch_ms>1200){
+  espnowSetHome(g_link_home,g_home_ssid,g_home_pass,g_dongle_home_ip);
+      espnowPollStatus();lastStatusPoll=millis();now=millis();
+    }
+
     // Wireless: the dongle beaconed settled unsaved sectors — fetch once the finger is off the glass
     static uint32_t svNextTry=0;
-    if(g_espnow_dirty&&g_wireless_mode&&g_espnow_started&&now>=svNextTry&&now-g_last_touch_ms>1200){
+    if(g_espnow_dirty&&g_wireless_mode&&(g_link_home||g_espnow_started)&&now>=svNextTry&&now-g_last_touch_ms>1200){
       svFetchWireless();
       if(g_espnow_dirty)svNextTry=now+30000;   // fetch failed — back off; the dongle keeps beaconing
     }

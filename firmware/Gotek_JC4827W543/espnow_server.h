@@ -107,4 +107,9 @@ bool   espnowSendDiskTo(const uint8_t* mac, uint32_t size);   // multicast: send
 // (ioIp seeds a cached IP and receives the resolved one to persist), push over TCP-3333.
 bool   espnowSendDiskHome(const String& ssid, const String& pass, String& ioIp, uint32_t size);
 void   espnowSetFlingName(const String& nameWithExt);   // 1.6.3 wireless DSK fix: real filename+ext for the next fling (sent as CMD_SET_NAME)
-void   espnowSendEject();
+// Ejects and waits for the dongle's answer: true = the disk is out (or, with loadId set, that load was already gone).
+// force also drops unsaved writes, so it asks first when the disk belongs to another screen.
+bool   espnowSendEject(bool force=false,uint32_t loadId=0);
+
+void espnowSetHome(bool enabled,const String& ssid,const String& pass,const String& ip);
+bool espnowPollStatus();

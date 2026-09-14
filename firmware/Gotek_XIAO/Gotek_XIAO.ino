@@ -529,6 +529,10 @@ static void handleTCPClient(WiFiClient& client) {
     else if (cmd == CMD_GET_STATUS)  doGetStatus(client);
     else if (cmd == CMD_EJECT)       doEject(client,false);
     else if (cmd == CMD_EJECT_FORCE) doEject(client,true);
+    else if(cmd==0x0F){   // capabilities: loaded + largest image (0x07-0x0E belong to the fleet commands and CLAIM)
+      uint8_t caps[8]={'G','C',1,(uint8_t)(g_disk_loaded?1:0)};
+      wrLE32(caps+4,MAX_FILE_BYTES);client.write(caps,sizeof(caps));
+    }
     else client.write((uint8_t)0x00);
     return;
   }
