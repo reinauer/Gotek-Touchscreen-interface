@@ -2626,7 +2626,15 @@ static bool doUnload();
 
 static bool g_espnow_started=false;
 static bool g_c6_ready=false;   // P4 5.9.12: true only when the C6 is confirmed up-to-date and STA is up; gates arming the radio
-static void ensureEspNow(){if(!g_espnow_started){espnowBegin();g_espnow_started=true;}}
+static void ensureEspNow(){if(g_c6_ready&&!g_espnow_started){espnowBegin();g_espnow_started=true;}}
+// A dongle that has to answer before its disk counts as ejected. Home Wi-Fi mode also runs the web page alone,
+// with the drive on the cable: no dongle was ever reached there until DONGLE_HOME_IP is known.
+static bool dongleSelected(){return g_link_home?g_dongle_home_ip.length()>0:espnowIsPaired();}
+static void configureTransport(){                 // the C6 radio stays up: only the link state changes
+  espnowSetHome(g_link_home,g_home_ssid,g_home_pass,g_dongle_home_ip);
+  if(g_link_home && g_espnow_started){espnowStop();g_espnow_started=false;}
+  if(g_wireless_mode && !g_link_home)ensureEspNow();
+}
 
 // ============================================================================
 // LANGUAGE / LOCALISATION (v5.5.0) — LANG= in CONFIG.TXT (SD-editable, persisted).
@@ -5608,7 +5616,7 @@ static bool svPersistWireless(uint32_t load_id,uint32_t img_size,const uint8_t*m
 }
 // Wireless fetch driver: overlay + dance + repaint. Called from loop/interlocks.
 static bool svFetchWireless(){
-  espnowSetHome(g_link_home,g_home_ssid,g_home_pass,g_dongle_home_ip);
+  configureTransport();
 
   if(g_saves_mode==0){g_espnow_dirty=false;return true;}                   // SAVES=OFF: ignore beacons
   if(!g_wireless_mode||(!g_link_home && (!g_espnow_started||!espnowIsPaired())))return false;
@@ -5628,19 +5636,20 @@ static bool svFetchWireless(){
 }
 
 // Freeze USB before the final save so no write can race the change.
-static bool svPrepareChange(){
-  espnowSetHome(g_link_home,g_home_ssid,g_home_pass,g_dongle_home_ip);
+// withDongle=false: only the drive on the cable changes hands (a browser upload over this screen's own Wi-Fi).
+static bool svPrepareChange(bool withDongle=true){
+  configureTransport();
   bool wasOnline=g_usb_online;
   if(wasOnline)hardDetach();
   if(!svFlushStandalone()){
     if(wasOnline)hardAttach();
     return false;
   }
-  if(g_wireless_mode && (g_espnow_dirty || g_sv_wl_path.length()) && !svFetchWireless()){
+  if(withDongle && g_wireless_mode && (g_espnow_dirty || g_sv_wl_path.length()) && !svFetchWireless()){
     if(wasOnline)hardAttach();
     return false;
   }
-  if(g_wireless_mode && g_saves_mode==0 && (g_link_home||espnowIsPaired()) && !espnowSendEject(true,g_sv_wl_loadid)){
+  if(withDongle && g_wireless_mode && g_saves_mode==0 && dongleSelected() && !espnowSendEject(true,g_sv_wl_loadid)){
     if(wasOnline)hardAttach();return false;
   }
   return true;
@@ -5681,7 +5690,7 @@ static bool claimAskUI(bool dirty, const char* who){
 }
 
 static bool doLoadSelected(const String&adfPath){
-  espnowSetHome(g_link_home,g_home_ssid,g_home_pass,g_dongle_home_ip);
+  configureTransport();
 
   // v4.9 / v5.x: HD (1.76MB) over wireless is now gated by the dongle's advertised
   // capability (pad[1] of the pairing reply). An HD-capable XIAO (2MB ramdisk,
@@ -5892,7 +5901,7 @@ __attribute__((unused)) static String g_loaded_display="";
 
 static bool doUnload(){
   if(!svPrepareChange())return false;
-  if(g_wireless_mode && (g_link_home||espnowIsPaired())){   // lab3-P4G7: real eject over Wi-Fi (saves pulled in svPrepareChange)
+  if(g_wireless_mode && dongleSelected()){   // lab3-P4G7: real eject over Wi-Fi (saves pulled in svPrepareChange)
     gfx_fillRect(0,VH/2-24,VW,48,COL_ACCENT);gfx_setTextSize(2);gfx_setTextColor(TFT_WHITE,COL_ACCENT);
     {const char*m="EJECTING ON THE DONGLE...";int tw=gfx_textWidth(m);gfx_setCursor((VW-tw)/2,VH/2-8);gfx_print(m);}gfx_flush();
     if(!espnowSendEject(g_saves_mode==0,g_sv_wl_loadid)){
@@ -7980,7 +7989,8 @@ static void drawInfoFull(){
 }
 static void infoAction(uint8_t act){
   switch(act){
-    case IA_MODE: { int m=!g_wireless_mode?0:(g_link_home?2:1); m=(m+1)%3; g_wireless_mode=(m!=0); g_link_home=(m==2); saveConfigKey("MODE",g_wireless_mode?"WIRELESS":"STANDALONE"); saveConfigKey("LINK",g_link_home?"HOMEWIFI":"ESPNOW"); applyRadioMode(); drawInfoFull(); } break;   // 5.9.19: live switch, no reboot, no splash
+    case IA_MODE: { if((g_sv_wl_path.length()||svPending())&&!doUnload())break;   // saves first: a failure keeps the disk and the mode
+      int m=!g_wireless_mode?0:(g_link_home?2:1); m=(m+1)%3; g_wireless_mode=(m!=0); g_link_home=(m==2); saveConfigKey("MODE",g_wireless_mode?"WIRELESS":"STANDALONE"); saveConfigKey("LINK",g_link_home?"HOMEWIFI":"ESPNOW"); applyRadioMode(); drawInfoFull(); } break;   // 5.9.19: live switch, no reboot, no splash
     case IA_FONT: applyFont((g_font+1)%3);saveConfigKey("FONT",fontKey(g_font));drawInfoFull();break;
     case IA_NEOUI: g_neo_on=!g_neo_on;applyTheme(g_theme_idx);relayout();saveConfigKey("NEO",g_neo_on?"ON":"OFF");{float mp=(float)maxScrollPx();if(g_scrollPx>mp)g_scrollPx=mp;}g_info_page=0;drawInfoFull();break;   // lab4-P4: live switch, no reboot
     case IA_THEME: applyTheme((g_theme_idx+1)%(NUM_THEMES-1));saveConfigKey("THEME",String(g_theme_idx));drawInfoFull();break;   // Vince test: theme cycling lives in CONFIG now
@@ -8190,7 +8200,7 @@ void loop(){
     static uint32_t lastStatusPoll=0;
     if(g_wireless_mode && true && g_sv_wl_path.length() &&
        now-lastStatusPoll>=10000 && now-g_last_touch_ms>1200){
-  espnowSetHome(g_link_home,g_home_ssid,g_home_pass,g_dongle_home_ip);
+      configureTransport();
       espnowPollStatus();lastStatusPoll=millis();now=millis();
     }
 

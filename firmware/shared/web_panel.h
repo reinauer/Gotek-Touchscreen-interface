@@ -216,7 +216,8 @@ static void hDiskStatus() {
 // Sketches with the save guard (svPrepareChange: the last save is on the card before the disk goes, or the
 // disk stays) define GTI_SAVE_GUARD. The others keep detaching without it.
 #if defined(GTI_SAVE_GUARD)
-static bool wpPrepareChange() { return svPrepareChange(); }
+// On our own Wi-Fi (g_web_ap) fetching a dongle's saves would take the radio away in the middle of the upload.
+static bool wpPrepareChange() { return svPrepareChange(!g_web_ap); }
 static void wpInvalidate()    { invalidateLocalImage(); }
 static bool wpUnload()        { return doUnload(); }
 #else

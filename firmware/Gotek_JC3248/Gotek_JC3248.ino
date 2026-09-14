@@ -6131,18 +6131,19 @@ static bool dongleHoldsDisk(){
          (g_sv_wl_path.length()||g_sv_wl_loadid||(g_dongle_loaded&&espnowXiaoOnline()));
 }
 // Freeze USB before the final save so no write can race the change.
-static bool svPrepareChange(){
+// withDongle=false: only the drive on the cable changes hands (a browser upload over this screen's own Wi-Fi).
+static bool svPrepareChange(bool withDongle=true){
   bool wasOnline=g_usb_online;
   if(wasOnline)hardDetach();
   if(!svFlushStandalone()){
     if(wasOnline)hardAttach();
     return false;
   }
-  if(g_wireless_mode && g_espnow_started && espnowIsPaired() && (g_espnow_dirty || g_sv_wl_path.length()) && !svFetchWireless()){   // fleet mode: fdFetchFirst asks the FluxDrive
+  if(withDongle && g_wireless_mode && g_espnow_started && espnowIsPaired() && (g_espnow_dirty || g_sv_wl_path.length()) && !svFetchWireless()){   // fleet mode: fdFetchFirst asks the FluxDrive
     if(wasOnline)hardAttach();
     return false;
   }
-  if(g_saves_mode==0 && dongleHoldsDisk() && !espnowSendEject(true,g_sv_wl_loadid)){
+  if(withDongle && g_saves_mode==0 && dongleHoldsDisk() && !espnowSendEject(true,g_sv_wl_loadid)){
     if(wasOnline)hardAttach();svToast("EJECT FAILED - DISK RETAINED");return false;
   }
   return true;
