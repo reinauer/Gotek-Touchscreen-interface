@@ -1327,7 +1327,8 @@ static void startEspnowApMode(){
   // start event has run - straight after WiFi.mode() it doesn't yet, the call fails and apm stayed
   // zero, so EVERY dongle was "GotekOMEGA-0000". esp_read_mac() reads the chip's own number and needs
   // no radio. SoftAP MAC = the BSSID the dongle broadcasts = its identity (Wire Protocol Registry).
-  uint8_t apm[6] = {0}; esp_read_mac(apm, ESP_MAC_WIFI_SOFTAP);
+  uint8_t apm[6] = {0};
+  if(esp_read_mac(apm,ESP_MAC_WIFI_SOFTAP)!=ESP_OK){Serial.println("Cannot read WiFi MAC");return;}
   char apid[24]; snprintf(apid, sizeof(apid), "%s-%02X%02X", AP_SSID, apm[4], apm[5]);
   char apline[32]; snprintf(apline, sizeof(apline), "AP: %s", apid);
   WiFi.softAP(apid, AP_PASS, ESPNOW_CHANNEL);

@@ -24,6 +24,7 @@
 // symbols). Rename the stub to .bak and drop this in.
 
 #include "espnow_server.h"
+#include "../shared/dongle_wifi.h"
 #include "../shared/save_geometry.h"
 #include <Arduino.h>
 #include "WiFi.h"
@@ -139,7 +140,7 @@ static void blockingScanHarvest() {
   int n = WiFi.scanNetworks(false /*blocking*/, false /*show_hidden*/, false /*passive*/, 300, DONGLE_AP_CHANNEL);
   if (n <= 0) { WiFi.scanDelete(); return; }
   for (int i = 0; i < n && _scanned_count < _scanCap; i++) {
-    if (!WiFi.SSID(i).startsWith(DONGLE_AP_SSID)) continue;   // 5.9.11: match GotekOMEGA AND GotekOMEGA-<mac> (unique-SSID dongles)
+    if (!gotekDongleSSID(WiFi.SSID(i))) continue;
     uint8_t* b = WiFi.BSSID(i);
     if (!b) continue;
     bool dup=false;
