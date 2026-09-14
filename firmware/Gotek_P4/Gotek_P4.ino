@@ -10,6 +10,7 @@
 #if CONFIG_ESP32P4_REV_MIN_FULL >= 300
 #error "Gotek_P4 is the ESP32-P4 v1.x sketch: set Tools > Chip Variant to 'Before v3.00'. For a v3.x chip open firmware/Gotek_P4_v3 instead."
 #endif
+#include "../shared/disk_lock.h"
 #include "USB.h"
 #include "USBMSC.h"
 // Merge step 1: the shared WebDAV client (see firmware/shared/README.md).
@@ -1124,7 +1125,7 @@ static inline void svSet(uint8_t*m,uint32_t i){m[i>>3]|=(uint8_t)(1u<<(i&7));}
 static volatile uint32_t g_sv_wseq=0;
 static uint32_t g_sv_fseq=0;
 static inline bool svPending(){ return g_sv_wseq!=g_sv_fseq; }
-static void svDirtyReset(){memset(g_sv_dirty,0,sizeof(g_sv_dirty));g_sv_dirty_count=0;g_sv_last_write=0;g_sv_wseq=0;g_sv_fseq=0;}
+static void svDirtyReset(){GotekDiskGuard guard;memset(g_sv_dirty,0,sizeof(g_sv_dirty));g_sv_dirty_count=0;g_sv_last_write=0;g_sv_wseq=0;g_sv_fseq=0;}
 static uint32_t g_sv_img_size=0;                         // bytes of the mounted image (standalone tracking)
 
 // ── the read path (5.9.37) ──────────────────────────────────────────────────
@@ -1166,6 +1167,8 @@ static int32_t onRead(uint32_t lba,uint32_t off,void*buf,uint32_t n){
 }
 
 static int32_t onWrite(uint32_t lba,uint32_t off,uint8_t*buf,uint32_t n){
+  GotekDiskGuard guard;
+  if(!n)return 0;
   // 5.9.37: under an alias mount this is the WRITE OVERLAY. The bound below is
   // now the scratch size (the BIGDISK size), not the image size: a write inside it is
   // captured and served back by onRead; one beyond it is refused, so the host
@@ -5508,6 +5511,7 @@ static bool svPatchCore(const String&master,const String&sav,const uint8_t*map,u
   bool ok=GotekSave::patch(SD_MMC, master, sav, map, mapBits,
     [&](uint32_t sector, uint32_t k, uint8_t* dst) {
       const uint8_t* src = packed ? packed + (size_t)k * 512 : ram + (size_t)(DATA_LBA + sector) * 512;
+      GotekDiskGuard guard;
       memcpy(dst, src, 512);
       return true;
     }, fromMaster, svErr);
@@ -5533,7 +5537,9 @@ static bool svPatchInPlace(const String&path,const uint8_t*map,uint32_t mapBits,
     uint32_t off=i*512UL; if(off>=fsz)break;
     uint32_t len=(fsz-off)<512?(fsz-off):512;       // never write past the end - the file keeps its size
     if(!f.seek(off)){svErr("seek to sector",i);ok=false;break;}
-    if(f.write(ram+(size_t)(DATA_LBA+i)*512,len)!=len){svErr("write sector",i);ok=false;break;}
+    uint8_t sector[512];                            // USB may rewrite the overlay while the card is busy
+    { GotekDiskGuard guard; memcpy(sector,ram+(size_t)(DATA_LBA+i)*512,len); }
+    if(f.write(sector,len)!=len){svErr("write sector",i);ok=false;break;}
   }
   f.flush();f.close();
   if(ok) savSetAdd(path);
@@ -5544,7 +5550,7 @@ static uint8_t g_sv_fail=0;
 static void svFlushStandalone(){
   if(!svPending())return;
   if(g_saves_mode==0||!g_loaded||!g_loaded_path.length()){g_sv_fseq=g_sv_wseq;return;}   // OFF / diag disk: nothing written to the card (lab15c: the Gotek still sees its own writes until eject)
-  uint32_t seq0=g_sv_wseq;                          // writes that land during the flush make it pending again
+  uint32_t seq0; { GotekDiskGuard guard; seq0=g_sv_wseq; }                          // writes that land during the flush make it pending again
   String master=g_loaded_path;                      // what the Amiga on the cable was given
   String orig=g_loaded_orig.length()?g_loaded_orig:master;
   String sav=(g_saves_mode==2)?orig:savPathFor(orig);   // lab15i: the cable ALWAYS saves to the plain save (or the image), never to a dongle's
