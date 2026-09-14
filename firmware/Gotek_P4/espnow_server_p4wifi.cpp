@@ -24,6 +24,7 @@
 // symbols). Rename the stub to .bak and drop this in.
 
 #include "espnow_server.h"
+#include "../shared/save_geometry.h"
 #include <Arduino.h>
 #include "WiFi.h"
 #include <WiFiClient.h>
@@ -346,8 +347,8 @@ static int pullSavesOnLink(const String& ip){
     uint32_t loadId =(uint32_t)hdr[4]|((uint32_t)hdr[5]<<8)|((uint32_t)hdr[6]<<16)|((uint32_t)hdr[7]<<24);
     uint32_t imgSz  =(uint32_t)hdr[8]|((uint32_t)hdr[9]<<8)|((uint32_t)hdr[10]<<16)|((uint32_t)hdr[11]<<24);
     uint16_t mapLen =(uint16_t)hdr[12]|((uint16_t)hdr[13]<<8);
-    bool okMap = (mapLen<=1024);
-    if (okMap && mapLen>0) { mapBuf=(uint8_t*)malloc(mapLen); okMap = mapBuf && readFullP(client,mapBuf,mapLen,5000); }
+    bool okMap = (imgSz==0 && mapLen==0) || GotekSaveGeometry::header(imgSz,mapLen);   // 0/0 = no disk in the dongle
+    if (okMap && mapLen>0) { mapBuf=(uint8_t*)malloc(mapLen); okMap = mapBuf && readFullP(client,mapBuf,mapLen,5000) && GotekSaveGeometry::bitmap(imgSz,mapBuf,mapLen); }
     uint32_t nSec=0; if (okMap && mapBuf) for(uint32_t i=0;i<(uint32_t)mapLen*8;i++) if((mapBuf[i>>3]>>(i&7))&1) nSec++;
     bool dataOk = okMap;
     if (dataOk && nSec>0) { packed=(uint8_t*)ps_malloc(nSec*512); if(!packed) packed=(uint8_t*)malloc(nSec*512); dataOk = packed && readFullP(client,packed,nSec*512,30000); }
