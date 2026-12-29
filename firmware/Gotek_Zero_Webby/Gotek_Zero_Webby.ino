@@ -38,6 +38,9 @@
 // ============================================================================
 
 #include <Arduino.h>
+#include "../shared/disk_lock.h"
+#include "../shared/image_upload.h"
+#include "../shared/dirty_snapshot.h"
 #include "USB.h"
 #include "USBMSC.h"
 #include "ESP32_NOW.h"
@@ -59,7 +62,9 @@
 #include <mdns.h>          // 1.6.11: mdns_delegate_hostname_add - the leader keeps its own name too
 #include <DNSServer.h>     // WEBBY: captive portal in AP mode
 #include <WiFiUdp.h>       // FLEET: UDP discovery beacon (home-WiFi only)
-#include "../shared/webui.h"   // PANEL: the shared SPA, gzipped, straight from firmware/shared (1.6.12: no stale copy per dongle folder)
+#include "../shared/app_page.h"    // UI unity: the one app of every device (FluxDrive's), gzipped (shared/app/make_app.py)
+#include "../shared/app_fonts.h"   // UI unity: Inter, the app's font
+#include "../shared/skin_tokens.h" // UI unity: the skin's eleven colours (/api/skin)
 
 // 1.6.8: ONE source, TWO builds - the SuperMini and the Waveshare S3-Zero differ only in their status light.
 //   0 = SuperMini  : two plain LEDs, red GPIO1 + blue GPIO2. GPIO21 is never touched.   (THIS sketch)
@@ -190,8 +195,7 @@ static inline bool dGet(const uint8_t*m,uint32_t i){return (m[i>>3]>>(i&7))&1;}
 static inline void dSet(uint8_t*m,uint32_t i){m[i>>3]|=(uint8_t)(1u<<(i&7));}
 static inline void dClr(uint8_t*m,uint32_t i){m[i>>3]&=(uint8_t)~(1u<<(i&7));}
 static inline void wrLE32(uint8_t*p,uint32_t v);   // 1.6.12: used in the pairing reply before its definition
-static portMUX_TYPE g_dirtyMux = portMUX_INITIALIZER_UNLOCKED;   // 1.6.12: g_dirty + g_dirty_count are touched from the USB task (onWrite) and from loop()
-static void dirtyReset(){portENTER_CRITICAL(&g_dirtyMux);memset(g_dirty,0,sizeof(g_dirty));g_dirty_count=0;portEXIT_CRITICAL(&g_dirtyMux);g_last_write_ms=0;g_next_beacon_ms=0;}
+static void dirtyReset(){GotekDiskGuard guard;memset(g_dirty,0,sizeof(g_dirty));g_dirty_count=0;g_last_write_ms=0;g_next_beacon_ms=0;}
 static uint32_t crc32sw(uint32_t crc,const uint8_t*p,size_t n){
   crc=~crc;
   while(n--){crc^=*p++;for(int k=0;k<8;k++)crc=(crc>>1)^(0xEDB88320UL&(uint32_t)(-(int32_t)(crc&1)));}
@@ -271,6 +275,9 @@ static int32_t onRead(uint32_t lba, uint32_t off, void* buf, uint32_t n) {
   memcpy(buf, g_disk+s, n); return (int32_t)n;
 }
 static int32_t onWrite(uint32_t lba, uint32_t off, uint8_t* buf, uint32_t n) {
+  GotekDiskGuard guard;
+  if(!n || !g_usb_online)return 0;
+
   uint32_t s = lba*SECTOR_SIZE+off;
   if (s+n > TOTAL_SECTORS*SECTOR_SIZE) return 0;
   memcpy(g_disk+s, buf, n);
@@ -282,14 +289,18 @@ static int32_t onWrite(uint32_t lba, uint32_t off, uint8_t* buf, uint32_t n) {
     if(l<DATA_LBA)continue;
     uint32_t i=l-DATA_LBA;
     if(i>=imgSecs)continue;
-    portENTER_CRITICAL(&g_dirtyMux); if(!dGet(g_dirty,i)){dSet(g_dirty,i);g_dirty_count=g_dirty_count+1;} portEXIT_CRITICAL(&g_dirtyMux);
+    if(!dGet(g_dirty,i)){dSet(g_dirty,i);g_dirty_count=g_dirty_count+1;}
   }
   g_last_write_ms=millis();
   return (int32_t)n;
 }
 static void usbEventCb(void*,esp_event_base_t,int32_t,void*) {}
-static void hardDetach() { MSC.mediaPresent(false); delay(100); tud_disconnect(); delay(500); g_usb_online=false; }
+static void hardDetach() {
+  { GotekDiskGuard guard; g_usb_online=false; }
+ MSC.mediaPresent(false); delay(100); tud_disconnect(); delay(500); g_usb_online=false; }
 static void hardAttach() {
+  { GotekDiskGuard guard; g_usb_online=true; }
+
   char rev[8]; snprintf(rev,sizeof(rev),"%lu",(unsigned long)g_rev_counter++);
   MSC.productRevision(rev); MSC.mediaPresent(true); delay(50); tud_connect(); delay(200);
   g_usb_online=true;
@@ -343,6 +354,7 @@ static char    g_loader_name[25] = {0};
 static uint8_t g_claim_mac[6]   = {0};
 static char    g_claim_name[25] = {0};
 static bool    g_claim_pending  = false;
+static bool    g_claim_force    = false;   // the claiming screen chose TAKE OVER: unsaved saves may be discarded
 static uint32_t g_claim_ms      = 0;      // a claim only counts for the fling that follows it (20 s)
 static void loaderClear(){ memset(g_loader_mac,0,6); g_loader_name[0]=0; }
 
@@ -727,7 +739,9 @@ static uint32_t   g_next_alive_ms = 0;   // FLEET: next "I'm alive" broadcast
 static inline void wrLE32(uint8_t*p,uint32_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);p[2]=(uint8_t)(v>>16);p[3]=(uint8_t)(v>>24);}
 static inline void wrLE16(uint8_t*p,uint16_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
 static void doEject(WiFiClient& client, bool force){
-  if (!force && g_dirty_count > 0) { client.write((uint8_t)0x02); client.flush(); return; }
+  bool wasLoaded=g_disk_loaded;
+  hardDetach();
+  if (!force && g_dirty_count > 0) { if(wasLoaded)hardAttach(); client.write((uint8_t)0x02); client.flush(); return; }
   if (g_disk_loaded) { hardDetach(); g_disk_loaded = false; }
   dirtyReset(); g_loaded_name=""; ledBlue(false); loaderClear();
   oledStatus("Gotek OMEGA " FW_VERSION, "Ejected (app)", "", "Ready");
@@ -741,20 +755,31 @@ static void doGetStatus(WiFiClient& client){
   client.write(r,21); client.flush();
 }
 static void doGetSave(WiFiClient& client){
-  uint32_t imgSecs=(g_image_size+SECTOR_SIZE-1)/SECTOR_SIZE; if(imgSecs>IMG_MAX_SECTORS)imgSecs=IMG_MAX_SECTORS;
+  uint32_t imgSecs=(g_image_size+SECTOR_SIZE-1)/SECTOR_SIZE;
+  if(imgSecs>IMG_MAX_SECTORS)imgSecs=IMG_MAX_SECTORS;
   uint16_t mapLen=(uint16_t)((imgSecs+7)/8);
-  memcpy(g_snap,g_dirty,mapLen);
-  uint8_t hdr[14]; hdr[0]='S';hdr[1]='V';hdr[2]='1';hdr[3]=0;
+  { GotekDiskGuard guard; GotekDirty::begin(g_dirty,g_snap,mapLen,g_dirty_count); }
+  uint8_t hdr[14]={'S','V','1',0};
   wrLE32(hdr+4,g_load_id); wrLE32(hdr+8,g_image_size); wrLE16(hdr+12,mapLen);
-  client.write(hdr,14);
+  bool sent=client.write(hdr,sizeof(hdr))==sizeof(hdr);
   uint32_t crc=crc32sw(0,g_snap,mapLen);
-  client.write(g_snap,mapLen);
-  uint32_t sent=0;
-  for(uint32_t i=0;i<imgSecs;i++){ if(!dGet(g_snap,i))continue; uint8_t* sec=g_disk+(DATA_LBA+i)*SECTOR_SIZE; client.write(sec,SECTOR_SIZE); crc=crc32sw(crc,sec,SECTOR_SIZE); sent++; oledProgress(sent,g_dirty_count); }
-  uint8_t cb[4]; wrLE32(cb,crc); client.write(cb,4); client.flush();
-  uint32_t t0=millis(); while(!client.available()&&millis()-t0<10000)delay(5);
-  bool ok=(client.available()&&client.read()==0x01);
-  if(ok){ portENTER_CRITICAL(&g_dirtyMux); for(uint32_t i=0;i<imgSecs;i++) if(dGet(g_snap,i)&&dGet(g_dirty,i)){dClr(g_dirty,i);if(g_dirty_count)g_dirty_count=g_dirty_count-1;} portEXIT_CRITICAL(&g_dirtyMux); g_next_beacon_ms=0; if(g_dirty_count==0) setLeds(false,g_disk_loaded); }
+  sent=sent && client.write(g_snap,mapLen)==mapLen;
+  uint8_t sector[SECTOR_SIZE];
+  for(uint32_t i=0;sent && i<imgSecs;i++){
+    if(!dGet(g_snap,i))continue;
+    { GotekDiskGuard guard; memcpy(sector,g_disk+(DATA_LBA+i)*SECTOR_SIZE,SECTOR_SIZE); }
+    // Send and checksum the same stable bytes; USB may now rewrite RAM.
+    sent=client.write(sector,SECTOR_SIZE)==SECTOR_SIZE;
+    crc=crc32sw(crc,sector,SECTOR_SIZE);
+  }
+  uint8_t cb[4]; wrLE32(cb,crc);
+  sent=sent && client.write(cb,sizeof(cb))==sizeof(cb); client.flush();
+  uint32_t t0=millis();
+  while(sent && client.connected() && !client.available() && millis()-t0<10000)delay(5);
+  bool ok=sent && client.available() && client.read()==0x01;
+  { GotekDiskGuard guard; GotekDirty::finish(g_dirty,g_snap,mapLen,g_dirty_count,ok); }
+  g_next_beacon_ms=0;
+  if(g_dirty_count==0)setLeds(false,g_disk_loaded);
 }
 static void sendDirtyBeacon(){
   PktDirty pkt={}; pkt.type=PKT_XIAO_DIRTY; pkt.load_id=g_load_id; pkt.dirty_count=g_dirty_count;
@@ -833,8 +858,12 @@ static void handleTCPClient(WiFiClient& client) {
         client.write(verdict); client.write(wl); client.write((const uint8_t*)who, wl);
         return;
       }
-      memcpy(g_claim_mac, in, 6); memcpy(g_claim_name, nb, 25); g_claim_pending = true; g_claim_ms = millis();
+      memcpy(g_claim_mac, in, 6); memcpy(g_claim_name, nb, 25); g_claim_pending = true; g_claim_force = force; g_claim_ms = millis();
       client.write((uint8_t)0x01);
+    }
+    else if(cmd==0x0F){   // capabilities: loaded + largest image (0x07-0x0E belong to the fleet commands and CLAIM)
+      uint8_t caps[8]={'G','C',1,(uint8_t)(g_disk_loaded?1:0)};
+      wrLE32(caps+4,MAX_FILE_BYTES);client.write(caps,sizeof(caps));
     }
     else if (cmd == CMD_SET_NAME) {   // #24: 1-byte length + name bytes -> g_next_name
       uint32_t tn=millis(); while(client.available()<1 && millis()-tn<2000){ if(!client.connected())break; delay(1); }
@@ -888,10 +917,20 @@ static void handleTCPClient(WiFiClient& client) {
   t0 = millis();
   while (client.available() <= 0 && client.connected() && millis()-t0 < 5000) delay(1);
   if (client.available() <= 0) { free(buf); client.write((uint8_t)0x00); client.stop(); oledStatus("No data", "", "", "disk untouched"); return; }
-  if (g_disk_loaded) { hardDetach(); g_disk_loaded = false; }
+  bool wasLoaded=g_disk_loaded;
+  hardDetach();
+  // 1.6.6: a forced claim is the user answering TAKE OVER to "those saves are lost". On the home LAN the fleet
+  // screens do not fetch a Webby's saves, so there a plain claim must do: refusing would block the dongle for good.
+  bool takeOver=g_claim_pending && (g_claim_force || g_webmode==1) && millis()-g_claim_ms<20000;
+  if(g_dirty_count && !takeOver){
+    if(wasLoaded)hardAttach();
+    free(buf);client.write((uint8_t)0x02);return;
+  }
+  g_disk_loaded=false;g_image_size=0;dirtyReset();
+  g_loaded_name="";
   t0 = millis();
-  while (received < size && millis()-t0 < 30000) {   // 30s = max STALL (no progress), not total  a slow-but-steady fling completes; t0 resets on every read below
-    if (!client.connected()) break;
+  while (received < size && millis()-t0 < 30000) {   // 30s = max STALL (no progress), not total: a slow-but-steady fling completes; t0 resets on every read below
+    if (!client.connected() && !client.available()) break;
     int avail = client.available(); if (avail <= 0) { delay(1); continue; }
     size_t toRead = min((size_t)avail, min(BUF, (size_t)(size-received)));
     int rd = client.read(buf, toRead);
@@ -936,9 +975,7 @@ static bool       g_dns_up = false;
 
 // upload streaming state
 static uint32_t g_up_recv = 0;
-static bool     g_up_overflow = false;
 static String   g_up_name = "";
-static bool     g_up_refused = false;    // 1.6.13: this upload comes from a station that may not load a disk
 static bool     g_ota_refused = false;   // 1.6.13: same for a firmware upload
 // 1.6.13: the mutating web routes of a locked dongle are for owner stations only (read-only routes stay
 // open, so a page that got through before the lock closed shows "locked" instead of going blank).
@@ -1001,38 +1038,55 @@ static void webFinishLoad(){
   oledStatus("LOADED!", "", "USB: attached", "Gotek ready");
   sendSimple(PKT_XIAO_DONE);   // harmless if no ESP-NOW peer
 }
+static GotekImageUpload g_upload;
+static bool prepareWebChange(){
+  bool wasLoaded=g_disk_loaded;
+  hardDetach();
+  // A disk loaded from the browser has no screen that could fetch its saves: do not lock the page out of it.
+  if(g_dirty_count && strcmp(g_loader_name,"web page")){if(wasLoaded)hardAttach();return false;}
+  g_disk_loaded=false;g_loaded_name="";g_image_size=0;dirtyReset();
+  return true;
+}
 static void handleUpload(){
-  HTTPUpload& up = server.upload();
-  if (up.status == UPLOAD_FILE_START) {
-    g_up_recv = 0; g_up_overflow = false;
-    g_up_refused = !webOwnerOk();   // 1.6.13: decided once, before any byte can touch the disk
-    g_up_name = up.filename; if (g_up_name.length()==0) g_up_name = "DISK.ADF";
-  } else if (up.status == UPLOAD_FILE_WRITE) {
-    if (g_up_refused) return;   // 1.6.13: swallow the body, the disk stays as it is
-    // 1.6.12: detach on the FIRST data chunk, not at START - an upload that dies before any
-    // data (or a 0-byte file) leaves the Amiga's disk alone
-    if (g_up_recv == 0 && up.currentSize > 0 && g_disk_loaded) { hardDetach(); g_disk_loaded = false; ledBlue(false); }
-    if (!g_up_overflow && g_up_recv + up.currentSize <= MAX_FILE_BYTES) {
-      memcpy(g_disk + DATA_LBA*SECTOR_SIZE + g_up_recv, up.buf, up.currentSize);
-      g_up_recv += up.currentSize;
-    } else { g_up_overflow = true; }
-  } else if (up.status == UPLOAD_FILE_END) {
-    // finalized by the POST responder below
-  } else if (up.status == UPLOAD_FILE_ABORTED) {
-    if (g_up_recv > 0) markDiskEmpty("browser upload aborted");   // 1.6.12: the data region is half new, half old
-    g_up_recv = 0; g_up_overflow = false;
+  HTTPUpload& up=server.upload();
+  if(up.status==UPLOAD_FILE_START){
+    if(!g_upload.start())return;
+    g_up_recv=0;g_up_name=up.filename; if(g_up_name.length()==0)g_up_name="DISK.ADF";
+    if(!webOwnerOk())g_upload.reject(403);   // 1.6.13: decided once, before any byte can touch the disk
+  }else if(up.status==UPLOAD_FILE_WRITE){
+    if(g_upload.write(up.currentSize,MAX_FILE_BYTES)){
+      // 1.6.12: detach on the FIRST data chunk, not at START - an upload that dies before any
+      // data (or a 0-byte file) leaves the Amiga's disk alone
+      if(g_up_recv==0 && up.currentSize && !prepareWebChange()){g_upload.reject(409);return;}
+      memcpy(g_disk+DATA_LBA*SECTOR_SIZE+g_up_recv,up.buf,up.currentSize);
+      g_up_recv+=up.currentSize;
+    }
+  }else if(up.status==UPLOAD_FILE_END){g_upload.end(up.totalSize);}
+  else if(up.status==UPLOAD_FILE_ABORTED){
+    g_upload.abort();
+    if(g_up_recv>0)markDiskEmpty("browser upload aborted");   // 1.6.12: the data region is half new, half old
+    g_up_recv=0;
   }
 }
+static bool acceptWebUpload(){
+  int code=g_upload.consume();
+  if(code==200)return true;
+  if(g_up_recv>0){g_up_recv=0;markDiskEmpty("browser upload failed");}
+  if(code==403){webRefuse();return false;}
+  const char* error=code==409 ? "Pending saves; save the current disk first" :
+    code==413 ? "image too big - this dongle holds up to 1.75 MB" : "Upload is missing or incomplete";
+  server.send(code,"application/json",String("{\"ok\":false,\"error\":\"")+error+"\",\"err\":\""+error+"\"}");
+  return false;
+}
 static void handleUploadDone(){
-  if (g_up_refused) { g_up_refused = false; g_up_recv = 0; webRefuse(); return; }   // 1.6.13
-  if (g_up_overflow) { markDiskEmpty("browser upload too big"); server.send(413,"application/json","{\"ok\":false,\"err\":\"image too big - this dongle holds up to 1.75 MB\"}"); return; }
-  if (g_up_recv == 0) { server.send(400,"application/json","{\"ok\":false,\"err\":\"empty upload\"}"); return; }
+  if(!acceptWebUpload())return;
   g_loaded_name = g_up_name;
   webFinishLoad();
   server.send(200,"application/json", statusJson());
 }
 static void handleEjectWeb(){
   if (!webOwnerOk()) { webRefuse(); return; }   // 1.6.13
+  if(!prepareWebChange()){server.send(409,"application/json","{\"error\":\"Pending saves\"}");return;}
   if (g_disk_loaded) { hardDetach(); g_disk_loaded = false; }
   dirtyReset(); g_loaded_name=""; ledBlue(false); loaderClear();
   oledStatus("Gotek OMEGA " FW_VERSION, "Ejected (web)", "", "Ready");
@@ -1130,6 +1184,53 @@ static void loadTheme(){
   File f=LittleFS.open("/THEME.TXT","r"); if(!f) return;
   String t=f.readStringUntil('\n'); t.trim(); f.close();
   if(t.length()) g_active_theme=t;
+}
+// UI unity: the dongle's skin, its eleven colours only (skin_tokens.h), in /SKIN.JSON as {"name":...,"tokens":{...}};
+// NEO when the file or a token is missing. GET /api/skin is open; POST /api/skin (that JSON, up to 1 KB) and
+// POST /api/skin/reset are owner-gated like every other change.
+static skin::Tokens g_skin = skin::neo();
+static String g_skin_name = "NEO";
+static bool saveSkin(const String& name, const skin::Tokens& t){
+  char tok[320]; skin::to_json(t, tok, sizeof tok);
+  if(!LittleFS.begin(true)) return false;
+  File f=LittleFS.open("/SKIN.JSON","w"); if(!f) return false;
+  f.print(String("{\"name\":\"") + jsonEsc(name) + "\",\"tokens\":" + tok + "}"); f.close();
+  return true;
+}
+static void loadSkin(){
+  if(!LittleFS.begin(true)) return;
+  File f=LittleFS.open("/SKIN.JSON","r"); if(!f) return;
+  const String j=f.readString(); f.close();
+  g_skin = skin::from_json(j.c_str());
+  char nm[32]; if (skin::find_value(j.c_str(), "name", nm, sizeof nm) && nm[0]) g_skin_name = nm;
+}
+static String skinJson(){
+  char tok[320]; skin::to_json(g_skin, tok, sizeof tok);
+  return String("{\"name\":\"") + jsonEsc(g_skin_name) + "\",\"tokens\":" + tok + "}";
+}
+static void apiSkin(){ server.send(200, "application/json", skinJson()); }
+static void apiSkinSave(){
+  if (!webOwnerOk()) { webRefuse(); return; }
+  const String body = server.arg("plain");
+  if (body.length() == 0 || body.length() > 1024) { server.send(400, "application/json", "{\"error\":\"a skin of up to 1 KB\",\"code\":\"bad_skin\"}"); return; }
+  char nm[32] = "";
+  String name = skin::find_value(body.c_str(), "name", nm, sizeof nm) ? String(nm) : String("Custom");
+  name.trim();
+  if (name.length() == 0 || name.length() > 24 || !asciiPrintable(name) || name.indexOf('\\') >= 0 || name.indexOf('"') >= 0) name = "Custom";   // no \ or ": /SKIN.JSON keeps the name as it is
+  const skin::Tokens t = skin::from_json(body.c_str());
+  if (!saveSkin(name, t)) { server.send(503, "application/json", "{\"error\":\"busy\"}"); return; }
+  g_skin = t; g_skin_name = name;
+  server.send(200, "application/json", skinJson());
+}
+static void apiSkinReset(){
+  if (!webOwnerOk()) { webRefuse(); return; }
+  if (!saveSkin("NEO", skin::neo())) { server.send(503, "application/json", "{\"error\":\"busy\"}"); return; }
+  g_skin = skin::neo(); g_skin_name = "NEO";
+  server.send(200, "application/json", skinJson());
+}
+static void sendFont(){
+  server.sendHeader("Cache-Control", "public, max-age=31536000, immutable");
+  server.send_P(200, "font/woff2", (PGM_P)inter_latin_woff2, inter_latin_woff2_len);
 }
 //  Web OTA (added by OMEGAWARE): flash a new firmware over WiFi into the
 // inactive OTA slot. Uses the WebServer upload stream (Webby is not our
@@ -1233,6 +1334,8 @@ static void apiSystemInfo(){
   j += "\"internet\":"; j += (g_webmode==1 ? "true" : "false"); j += ",";
   j += "\"internet_ssid\":\""; j += (g_webmode==1 ? jsonEsc(g_ssid) : String("")); j += "\",";
   j += "\"internet_ip\":\""; j += (g_webmode==1 ? ip : String("")); j += "\",";
+  j += "\"device\":\"Webby\",\"lang\":\"en\",\"drive_names\":[\"Gotek\"],";   // UI unity: what this dongle can do; the app shows only those tabs and rows
+  j += "\"features\":[\"drives\",\"images:any\",\"skins\",\"ota\",\"wifi\",\"fleet\",\"classic\"],";
   j += "\"has_sd\":false,\"has_display\":false,\"has_ota\":true,";
   j += "\"ftp_enabled\":false,\"dav_enabled\":false,\"log_enabled\":false";
   j += "}";
@@ -1252,14 +1355,13 @@ static void apiDiskStatus(){
 }
 static void apiDiskUnload(){
   if (!webOwnerOk()) { webRefuse(); return; }   // 1.6.13
+  if(!prepareWebChange()){server.send(409,"application/json","{\"error\":\"Pending saves\"}");return;}
   if (g_disk_loaded) { hardDetach(); g_disk_loaded = false; }
   dirtyReset(); g_loaded_name=""; ledBlue(false); loaderClear();
   server.send(200,"application/json","{\"status\":\"ok\"}");
 }
 static void apiGamesUploadDone(){
-  if (g_up_refused) { g_up_refused = false; g_up_recv = 0; webRefuse(); return; }   // 1.6.13
-  if (g_up_overflow) { markDiskEmpty("browser upload too big"); server.send(413,"application/json","{\"error\":\"image too big for the HD ramdisk\"}"); return; }
-  if (g_up_recv == 0) { server.send(400,"application/json","{\"error\":\"empty upload\"}"); return; }
+  if(!acceptWebUpload())return;
   g_loaded_name = g_up_name;
   webFinishLoad();
   String j = "{\"name\":\""; j += jsonEsc(g_up_name); j += "\",\"bytes\":"; j += String((unsigned)g_up_recv); j += "}";
@@ -1319,12 +1421,11 @@ static void sendDonglePage(){   // size-trim: stored gzipped (dongle_page.h)
   server.send_P(200, "text/html", (PGM_P)dongle_page_gz, dongle_page_gz_len);
 }
 static void handleWebUI(){
-  // In AP/setup mode (not yet on home WiFi) serve the focused setup portal
-  // with the WiFi scan + feedback, not the rich SPA  the SPA is for once
-  // the dongle is on the LAN. Fixes "/" opening the wrong page during setup.
-  if (g_webmode != 1) { sendDonglePage(); return; }
+  // UI unity: the one app in every mode (it has Wi-Fi setup and loading a disk); the setup page with the access point
+  // and ESP-NOW stays at /classic, linked from More.
   server.sendHeader("Content-Encoding","gzip");
-  server.send_P(200, "text/html", (PGM_P)webui_gz, webui_gz_len);
+  server.sendHeader("Cache-Control","no-cache");
+  server.send_P(200, "text/html", (PGM_P)app_page_gz, app_page_gz_len);
 }
 
 static void handleRoot(){ sendDonglePage(); }
@@ -1476,7 +1577,11 @@ static void startWebServer(){
   // PANEL: Dimmy's SPA is the front door; the old simple page stays at /classic.
   server.on("/", HTTP_GET, [](){ if (isPortalProbe()) { sendCaptive(); return; } handleWebUI(); });   // 1.6.11: signpost in the phone's sign-in window
   server.on("/classic", HTTP_GET, handleRoot);
-  server.on("/app", HTTP_GET, [](){ server.sendHeader("Content-Encoding","gzip"); server.send_P(200, "text/html", (PGM_P)webui_gz, webui_gz_len); });   // 1.6.9: the full shared interface in any mode (linked from the setup page)
+  server.on("/app", HTTP_GET, [](){ server.sendHeader("Location", "/"); server.send(302, "text/plain", ""); });   // UI unity: the app is at / now
+  server.on("/fonts/inter-latin.woff2", HTTP_GET, sendFont);
+  server.on("/api/skin",       HTTP_GET,  apiSkin);
+  server.on("/api/skin",       HTTP_POST, apiSkinSave);
+  server.on("/api/skin/reset", HTTP_POST, apiSkinReset);
   // legacy simple endpoints (kept  the /classic page and any old clients use them)
   server.on("/status", HTTP_GET, [](){ server.send(200,"application/json", statusJson()); });
   server.on("/upload", HTTP_POST, handleUploadDone, handleUpload);
@@ -1671,6 +1776,7 @@ void setup() {
   loadWifiCfg();      // WEBBY: home creds + mode
   fixPref();          // 1.6.15: PREF= (or derived from MODE=/SSID= for a file written by older firmware)
   loadTheme();        // PANEL: last-chosen web theme
+  loadSkin();         // UI unity: the app's skin (NEO when none)
 
   // WEBBY: pick the radio mode.
   bool tryWifi = (g_pref == "auto" && g_ssid.length() > 0);
